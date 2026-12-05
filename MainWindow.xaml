@@ -115,6 +115,19 @@
                             <TextBlock Grid.Column="1" Text="Touchdown" Foreground="#eaf4ff" VerticalAlignment="Center" Margin="0,0,8,0" />
                             <CheckBox Grid.Column="3" IsChecked="{Binding TouchdownVisible, Mode=TwoWay}" VerticalAlignment="Center" />
                         </Grid>
+
+                        <!-- Top-down runway view under the graph (shown when the data has positions). -->
+                        <Grid Margin="0,4,0,0" ToolTip="Top-down runway view below the graph (needs 'Record runway situation')">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" SharedSizeGroup="LegendSwatch" />
+                                <ColumnDefinition Width="Auto" SharedSizeGroup="LegendName" />
+                                <ColumnDefinition Width="Auto" SharedSizeGroup="LegendRange" />
+                                <ColumnDefinition Width="Auto" SharedSizeGroup="LegendCheck" />
+                            </Grid.ColumnDefinitions>
+                            <Rectangle Grid.Column="0" Width="16" Height="6" Stroke="White" StrokeThickness="1" Fill="#2a3344" VerticalAlignment="Center" Margin="0,0,8,0" />
+                            <TextBlock Grid.Column="1" Text="Runway" Foreground="#eaf4ff" VerticalAlignment="Center" Margin="0,0,8,0" />
+                            <CheckBox Grid.Column="3" IsChecked="{Binding RunwayVisible, Mode=TwoWay}" VerticalAlignment="Center" />
+                        </Grid>
                     </StackPanel>
                 </StackPanel>
             </Border>

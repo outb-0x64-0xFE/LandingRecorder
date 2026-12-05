@@ -16,6 +16,14 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     private static readonly TimeSpan ConnectedTickInterval = TimeSpan.FromMilliseconds(16);
     private static readonly TimeSpan DisconnectedTickInterval = TimeSpan.FromSeconds(5);
 
+    // Nearby airports are looked up (while low enough) this often, or sooner after moving this far.
+    private static readonly TimeSpan AirportLookupInterval = TimeSpan.FromSeconds(30);
+    private const double AirportLookupDistanceFeet = 3000 / RunwayGeometry.MetersPerFoot;
+    private const double AirportLookupMinRepeatDistanceFeet = 300 / RunwayGeometry.MetersPerFoot;
+    // How long the auto-save at stop waits for runway data still on its way.
+    private static readonly TimeSpan RunwayDataSaveWait = TimeSpan.FromSeconds(2);
+    private const double RunwayZoomFactor = 1.1;
+
     private readonly SimConnectService _simConnectService;
     private readonly JoystickInputService _joystickInput;
     private readonly VideoCaptureService _videoCaptureService;
@@ -32,6 +40,18 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     private DateTime _startTime;
 
     private bool _touchdownVisible = true;
+    private bool _runwayVisible = true;
+    private double _runwayLateralZoom = 1;
+
+    // Runways near the displayed data and the runway end each point is about (parallel to _points).
+    private readonly RunwayTrack _runwayTrack = new();
+    private bool _hasPositionData;
+    private DateTime _lastAirportLookupUtc = DateTime.MinValue;
+    private PositionSample? _lastAirportLookupPosition;
+    private bool _airportLookupActive;
+    // A stopped recording's auto-save, held back briefly while runway data is still arriving.
+    private string? _deferredSavePath;
+    private DateTime _deferredSaveDeadlineUtc;
 
     // Variables (name -> units) present in the displayed data: the loaded file's header, or what the
     // current/last live recording captured. Null when there's no data. Drives each PlotLine's availability.
@@ -138,6 +158,47 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         }
     }
 
+    public bool RunwayVisible
+    {
+        get => _runwayVisible;
+        set
+        {
+            if (SetProperty(ref _runwayVisible, value))
+            {
+                GraphInvalidated?.Invoke(this, EventArgs.Empty);
+            }
+        }
+    }
+
+    /// <summary>Whether the runway view is shown: enabled in the legend and the displayed data has positions.</summary>
+    public bool ShowRunwayView => RunwayVisible && _hasPositionData;
+
+    /// <summary>Lateral magnification of the runway view (1 = the runway takes a third of its height).</summary>
+    public double RunwayLateralZoom => _runwayLateralZoom;
+
+    /// <summary>The runway situation at the cursor (or the latest point without one); null if not near a runway.</summary>
+    public RunwaySituation? GetRunwaySituation() =>
+        RunwaySituation.Build(_points, _runwayTrack, SelectedPointIndex ?? _points.Count - 1, _settings);
+
+    /// <summary>Position sample at the cursor (or the latest point), for the runway view's text when no runway applies.</summary>
+    public PositionSample? GetCursorPosition()
+    {
+        var index = SelectedPointIndex ?? _points.Count - 1;
+        return index >= 0 && index < _points.Count ? _points[index].Position : null;
+    }
+
+    public void ZoomRunwayView(int wheelDelta)
+    {
+        _runwayLateralZoom = Math.Clamp(_runwayLateralZoom * Math.Pow(RunwayZoomFactor, wheelDelta / 120.0), 0.05, 50);
+        GraphInvalidated?.Invoke(this, EventArgs.Empty);
+    }
+
+    public void ResetRunwayViewZoom()
+    {
+        _runwayLateralZoom = 1;
+        GraphInvalidated?.Invoke(this, EventArgs.Empty);
+    }
+
     public event EventHandler? GraphInvalidated;
 
     // --- Video ---
@@ -194,8 +255,17 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     {
         var recording = Recording.Load(filePath);
 
+        FlushDeferredSave();
         _points.Clear();
         _points.AddRange(recording.Points);
+        _hasPositionData = _points.Any(point => point.Position is not null);
+        _runwayTrack.Reset(recording.Runways ?? [], _points);
+        if (_hasPositionData)
+        {
+            var tracked = _runwayTrack.Assignments.Where(end => end is not null).Distinct().Select(end => _runwayTrack.Ends[end!.Value].Name);
+            AppLogger.WriteLine($"Loaded recording with {_runwayTrack.Runways.Count} runway(s); runway ends tracked: {string.Join(", ", tracked.DefaultIfEmpty("none"))}.");
+        }
+
         SelectedPointIndex = null;
 
         // A variable counts as present only if the header lists it AND some point actually has a value
@@ -263,7 +333,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     }
 
     private Recording CreateRecording() =>
-        new(_dataVariables ?? new Dictionary<string, string>(), [.. _points]);
+        new(_dataVariables ?? new Dictionary<string, string>(), [.. _points], _runwayTrack.Runways.Count > 0 ? [.. _runwayTrack.Runways] : null);
 
     private void SetDataVariables(IReadOnlyDictionary<string, string>? variables)
     {
@@ -347,8 +417,11 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     private void StartRecording()
     {
+        FlushDeferredSave();
         IsRecording = true;
         _points.Clear();
+        _runwayTrack.Clear();
+        _hasPositionData = false;
         SelectedPointIndex = null;
         _groundContactTimeUtc = null;
         EnsureJoystickForRecording();
@@ -374,15 +447,134 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
         if (_recordingDataPath is not null && _points.Count > 0)
         {
-            SaveRecordingFile(_recordingDataPath);
+            if (_hasPositionData && _simConnectService.HasPendingRunwayRequests)
+            {
+                // Finished in Tick() once the runway data arrives (or the wait runs out).
+                AppLogger.WriteLine($"Recording stopped; waiting up to {RunwayDataSaveWait.TotalSeconds:0} s for pending runway data before saving.");
+                _deferredSavePath = _recordingDataPath;
+                _deferredSaveDeadlineUtc = DateTime.UtcNow + RunwayDataSaveWait;
+            }
+            else
+            {
+                SaveRecordingFile(_recordingDataPath);
+            }
         }
 
         _recordingDataPath = null;
     }
 
+    /// <summary>Writes a held-back auto-save now, with whatever runway data has arrived.</summary>
+    private void FlushDeferredSave()
+    {
+        if (_deferredSavePath is not { } path)
+        {
+            return;
+        }
+
+        _deferredSavePath = null;
+        AppLogger.WriteLine(_simConnectService.HasPendingRunwayRequests
+            ? $"Saving without the runway data still pending; recording has {_runwayTrack.Runways.Count} runway(s)."
+            : $"Runway data complete; recording has {_runwayTrack.Runways.Count} runway(s).");
+        SaveRecordingFile(path);
+    }
+
+    /// <summary>
+    /// Adds runways the sim has delivered near <paramref name="sample"/> to the track (reassigning every point if any
+    /// was new); true if it did. New runways keep arriving asynchronously after the airport lookups.
+    /// </summary>
+    private bool AddNearbyRunways(PositionSample sample)
+    {
+        var previous = _runwayTrack.Runways.ToList();
+        if (!_runwayTrack.AddNearbyRunways(_simConnectService.KnownRunways, sample, _points))
+        {
+            return false;
+        }
+
+        var added = _runwayTrack.Runways.Except(previous).Select(runway => $"{runway.AirportIcao} {runway.PrimaryDesignator}/{runway.SecondaryDesignator}");
+        AppLogger.WriteLine($"Recording runways updated: added {string.Join(", ", added)}; now {_runwayTrack.Runways.Count} runway(s), points reassigned.");
+        return true;
+    }
+
+    /// <summary>
+    /// Logs when the latest live point starts, changes or stops being about a runway end, with where the aircraft
+    /// was in that runway's frame, to make the tracking decisions traceable in app.log.
+    /// </summary>
+    private void LogRunwayTrackingChange()
+    {
+        var assignments = _runwayTrack.Assignments;
+        if (assignments.Count == 0 || _points[^1].Position is not { } sample)
+        {
+            return;
+        }
+
+        var current = assignments[^1];
+        var previous = assignments.Count > 1 ? assignments[^2] : null;
+        if (current == previous && assignments.Count > 1)
+        {
+            return;
+        }
+
+        var time = _points[^1].TimeSeconds;
+        string Describe(RunwayEnd end)
+        {
+            var (along, cross) = end.Project(sample.Latitude, sample.Longitude);
+            return $"{end.Name} (along {along:0} ft, {FormatSigned(cross)} ft cross, hdg diff {RunwayGeometry.AngleDifference(sample.HeadingTrue, end.HeadingTrue):0}°, {sample.HeightAglFeet:0} ft AGL)";
+        }
+
+        if (current is int currentIndex)
+        {
+            AppLogger.WriteLine($"t={time:0.0}s: tracking runway {Describe(_runwayTrack.Ends[currentIndex])}"
+                + (previous is int previousIndex ? $", was {_runwayTrack.Ends[previousIndex].Name}" : ""));
+        }
+        else if (previous is int previousIndex)
+        {
+            AppLogger.WriteLine($"t={time:0.0}s: no longer tracking runway {Describe(_runwayTrack.Ends[previousIndex])}");
+        }
+    }
+
+    private static string FormatSigned(double value) => value.ToString("+0;-0;0");
+
+    /// <summary>While low enough, asks the sim for nearby airports every 30 s or after moving a few km.</summary>
+    private void LookUpAirportsIfDue(PositionSample? position)
+    {
+        var active = _settings.RecordRunwaySituation && _simConnectService.IsConnected && position is not null
+            && position.HeightAglFeet <= _settings.AirportLookupMaxHeightFeet;
+        if (active != _airportLookupActive)
+        {
+            _airportLookupActive = active;
+            if (_settings.RecordRunwaySituation && position is not null)
+            {
+                AppLogger.WriteLine(active
+                    ? $"Runway search active: at {position.HeightAglFeet:0} ft AGL (lookups at or below {_settings.AirportLookupMaxHeightFeet:0} ft)."
+                    : $"Runway search paused: at {position.HeightAglFeet:0} ft AGL (above {_settings.AirportLookupMaxHeightFeet:0} ft).");
+            }
+        }
+
+        if (!active || position is null)
+        {
+            return;
+        }
+
+        // The periodic repeat is skipped while (nearly) stationary: the same spot yields the same airport list.
+        var now = DateTime.UtcNow;
+        var distance = _lastAirportLookupPosition is { } last
+            ? RunwayGeometry.DistanceFeet(last.Latitude, last.Longitude, position.Latitude, position.Longitude)
+            : double.PositiveInfinity;
+        if (distance > AirportLookupDistanceFeet
+            || (now - _lastAirportLookupUtc >= AirportLookupInterval && distance > AirportLookupMinRepeatDistanceFeet))
+        {
+            _simConnectService.RequestNearbyAirports();
+            _lastAirportLookupUtc = now;
+            _lastAirportLookupPosition = position;
+        }
+    }
+
     private void Reset()
     {
+        FlushDeferredSave();
         _points.Clear();
+        _runwayTrack.Clear();
+        _hasPositionData = false;
         SelectedPointIndex = null;
         SetDataVariables(null);
         SetVideoSource(null);
@@ -421,14 +613,40 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             }
         }
 
+        var position = _simConnectService.LatestPosition;
+        LookUpAirportsIfDue(position);
+
         if (IsRecording)
         {
             var elapsedSeconds = (DateTime.UtcNow - _startTime).TotalSeconds;
             var values = _simConnectService.GetRecordedValuesSnapshot();
             _joystickInput.ReadAxes(_recordedJoystickAxes, values);
 
-            // TouchdownSim is always recorded, independent of which variables the plot lines use.
-            _points.Add(new DataPoint(elapsedSeconds, values, isTouchdownSim));
+            // TouchdownSim is always recorded, independent of which variables the plot lines use; so is the
+            // position when the runway situation is enabled.
+            var recordedPosition = _settings.RecordRunwaySituation ? position : null;
+            var point = new DataPoint(elapsedSeconds, values, isTouchdownSim, recordedPosition);
+            _points.Add(point);
+            _hasPositionData |= recordedPosition is not null;
+            if (recordedPosition is null || !AddNearbyRunways(recordedPosition))
+            {
+                _runwayTrack.Append(point);
+            }
+
+            LogRunwayTrackingChange();
+        }
+        else if (_deferredSavePath is not null)
+        {
+            // Runway data arriving after the stop still belongs to the recording being saved.
+            if (_points.LastOrDefault(point => point.Position is not null)?.Position is { } lastPosition)
+            {
+                AddNearbyRunways(lastPosition);
+            }
+
+            if (!_simConnectService.HasPendingRunwayRequests || DateTime.UtcNow >= _deferredSaveDeadlineUtc)
+            {
+                FlushDeferredSave();
+            }
         }
 
         _previousHeightAboveGroundFeet = heightAboveGroundFeet;
@@ -437,6 +655,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         if (_points.Count > MaxPoints)
         {
             _points.RemoveAt(1);
+            _runwayTrack.RemoveAt(1);
         }
 
         OnPropertyChanged(nameof(CanSave));
@@ -596,6 +815,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         {
             StopRecording();
         }
+
+        FlushDeferredSave();
 
         _videoCaptureService.Dispose();
         _joystickInput.Dispose();

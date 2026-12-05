@@ -7,6 +7,7 @@ using System.Windows.Media;
 using System.Windows.Shapes;
 using System.Windows.Threading;
 using Microsoft.Win32;
+using LandingRecorder.Models;
 using LandingRecorder.Services;
 using LandingRecorder.ViewModels;
 
@@ -30,6 +31,10 @@ public partial class MainWindow : Window
     private Point? _legendDragOffset;
     private LineDrag? _lineDrag;
     private double _graphPlotHeight;
+    // Runway view height (dragged by its top edge) and the in-progress resize: mouse Y and height at drag start.
+    private double _runwayPanelHeight = 150;
+    private (double StartY, double StartHeight)? _runwayPanelDrag;
+    private double _runwayPanelTop = double.PositiveInfinity;
 
     /// <summary>An in-progress drag of a plot line's handle: the line and its range/mouse Y at drag start.</summary>
     private sealed record LineDrag(PlotLineViewModel Line, double StartY, double StartMin, double StartMax);
@@ -47,6 +52,7 @@ public partial class MainWindow : Window
         {
             // e.g. Alt+Tab mid-drag: no MouseUp arrives, so end the drag/scrub here or playback stays paused.
             _lineDrag = null;
+            _runwayPanelDrag = null;
             EndScrub();
         };
 
@@ -228,7 +234,8 @@ public partial class MainWindow : Window
 
     private void GraphCanvas_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
-        if (_viewModel.Points.Count == 0)
+        // The runway view's X axis is distance, not time, so clicks there (e.g. on its labels) don't scrub.
+        if (_viewModel.Points.Count == 0 || e.GetPosition(GraphCanvas).Y >= _runwayPanelTop)
         {
             return;
         }
@@ -240,7 +247,13 @@ public partial class MainWindow : Window
 
     private void GraphCanvas_MouseMove(object sender, MouseEventArgs e)
     {
-        if (_lineDrag is not null && GraphCanvas.IsMouseCaptured && e.LeftButton == MouseButtonState.Pressed)
+        if (_runwayPanelDrag is { } panelDrag && GraphCanvas.IsMouseCaptured && e.LeftButton == MouseButtonState.Pressed)
+        {
+            // Dragging the top edge up makes the panel taller (and the graph shorter).
+            _runwayPanelHeight = Math.Clamp(panelDrag.StartHeight - (e.GetPosition(GraphCanvas).Y - panelDrag.StartY), MinRunwayPanelHeight, GraphCanvas.ActualHeight * MaxRunwayPanelFraction);
+            DrawGraph();
+        }
+        else if (_lineDrag is not null && GraphCanvas.IsMouseCaptured && e.LeftButton == MouseButtonState.Pressed)
         {
             UpdateLineDrag(e.GetPosition(GraphCanvas).Y);
         }
@@ -261,6 +274,14 @@ public partial class MainWindow : Window
 
     private void GraphCanvas_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
     {
+        if (_runwayPanelDrag is not null)
+        {
+            _runwayPanelDrag = null;
+            GraphCanvas.ReleaseMouseCapture();
+            e.Handled = true;
+            return;
+        }
+
         if (_lineDrag is not null)
         {
             _lineDrag = null;
@@ -565,6 +586,12 @@ public partial class MainWindow : Window
 
         GraphCanvas.Children.Clear();
 
+        // The runway view takes the bottom of the canvas; the graph (with its time axis) shrinks above it.
+        var runwayPanelHeight = _viewModel.ShowRunwayView ? Math.Clamp(_runwayPanelHeight, MinRunwayPanelHeight, height * MaxRunwayPanelFraction) : 0;
+        var fullHeight = height;
+        height -= runwayPanelHeight;
+        _runwayPanelTop = runwayPanelHeight > 0 ? height : double.PositiveInfinity;
+
         var margin = 36.0;
         var plotWidth = width - margin * 2;
         var plotHeight = height - margin * 2;
@@ -589,7 +616,8 @@ public partial class MainWindow : Window
             AddText(x - 10, height - margin + 16, $"{xAxisMax * tick / 5.0:F1}s", 12);
         }
 
-        AddText(width / 2 - 20, height - 8, "Time", 12);
+        // Above the runway view, sit on the tick-label row (the middle of it is free) instead of below it.
+        AddText(width / 2 - 20, runwayPanelHeight > 0 ? height - margin + 16 : height - 8, "Time", 12);
 
         if (_viewModel.TouchdownVisible)
         {
@@ -666,6 +694,322 @@ public partial class MainWindow : Window
                 }
             }
         }
+
+        if (runwayPanelHeight > 0)
+        {
+            DrawRunwayView(new Rect(0, height, width, fullHeight - height), margin);
+        }
+    }
+
+    private const double MinRunwayPanelHeight = 80;
+    private const double MaxRunwayPanelFraction = 0.6;
+    // Lateral scale at zoom 1: the panel's half-height spans this many runway widths of cross-track distance.
+    private const double RunwayViewHalfWidths = 1.5;
+    // Aiming point bars as drawn: 150 ft long, between these fractions of the runway width from the centerline.
+    private const double AimingBarLengthFeet = 150;
+    private const double AimingBarInner = 0.12;
+    private const double AimingBarOuter = 0.32;
+
+    private static readonly SolidColorBrush RunwayPathBrush = Freeze(new SolidColorBrush(Color.FromRgb(0x4A, 0xD7, 0xFF)));
+    private static readonly SolidColorBrush TrackArrowBrush = Freeze(new SolidColorBrush(Color.FromRgb(0x65, 0xDC, 0x91)));
+    private static readonly SolidColorBrush WindArrowBrush = Freeze(new SolidColorBrush(Color.FromRgb(0xFF, 0xB3, 0x47)));
+    private static readonly Geometry AircraftGeometry = Geometry.Parse(
+        "M 12,0 L 8,-1.6 L 2,-1.6 L -2,-11 L -5,-11 L -3,-1.6 L -9,-1.6 L -11,-5 L -13,-5 L -12,0 L -13,5 L -11,5 L -9,1.6 L -3,1.6 L -5,11 L -2,11 L 2,1.6 L 8,1.6 Z");
+
+    private static T Freeze<T>(T freezable) where T : Freezable
+    {
+        freezable.Freeze();
+        return freezable;
+    }
+
+    /// <summary>
+    /// Top-down view of the runway the cursor point is about, landing direction left to right: runway outline,
+    /// centerline, threshold, aiming point bars, touchdown zone end, the aircraft's path over this runway end
+    /// (dotted airborne, solid on the ground, yellow ✕ at touchdowns) and the aircraft at the cursor with heading,
+    /// ground track and wind arrows. The path's cross-track scale is exaggerated (zoomable with the wheel); the
+    /// aircraft and arrows are drawn at true angles relative to the runway.
+    /// </summary>
+    private void DrawRunwayView(Rect area, double sideMargin)
+    {
+        var background = new Rectangle
+        {
+            Width = area.Width,
+            Height = area.Height,
+            Fill = new SolidColorBrush(Color.FromArgb(0xCC, 0x0B, 0x12, 0x20)),
+            ToolTip = "Runway view: scroll to zoom across the runway, right-click to reset, drag the top edge to resize",
+        };
+        Canvas.SetLeft(background, area.Left);
+        Canvas.SetTop(background, area.Top);
+        background.MouseLeftButtonDown += (_, e) => e.Handled = true; // Its X axis is distance, not time: no scrubbing.
+        background.MouseRightButtonDown += (_, e) =>
+        {
+            _viewModel.ResetRunwayViewZoom();
+            e.Handled = true;
+        };
+        background.MouseWheel += (_, e) =>
+        {
+            _viewModel.ZoomRunwayView(e.Delta);
+            e.Handled = true;
+        };
+        GraphCanvas.Children.Add(background);
+        AddLine(area.Left, area.Top, area.Right, area.Top, Brushes.White, 0.3);
+
+        const double labelBand = 18;
+        const double textBand = 22;
+        var left = area.Left + sideMargin;
+        var right = area.Right - sideMargin;
+        var top = area.Top + labelBand;
+        var bottom = area.Bottom - textBand;
+        var textY = area.Bottom - textBand + 3;
+
+        var situation = _viewModel.GetRunwaySituation();
+        if (situation is null || right - left < 50 || bottom - top < 20)
+        {
+            AddText(left, area.Top + area.Height / 2 - 18, "No runway near the cursor", 13);
+            if (_viewModel.GetCursorPosition() is { } position)
+            {
+                AddText(left, textY, FormatMotion(position, null), 12);
+            }
+
+            AddRunwayPanelResizeGrip(area);
+            return;
+        }
+
+        var end = situation.End;
+        var widthFeet = Math.Max(end.Runway.WidthFeet, 30);
+        var halfRangeFeet = widthFeet * RunwayViewHalfWidths / _viewModel.RunwayLateralZoom;
+        var centerY = (top + bottom) / 2;
+        var halfHeight = (bottom - top) / 2;
+        double X(double along) => left + (along - situation.ViewStartFeet) / (situation.ViewEndFeet - situation.ViewStartFeet) * (right - left);
+        double Y(double cross) => centerY + Math.Clamp(cross / halfRangeFeet, -1, 1) * halfHeight;
+
+        // Runway surface, with the displaced (non-landing) part darker.
+        var runwayLeft = X(end.RunwayStartFeet);
+        var runwayRight = X(end.RunwayEndFeet);
+        var runwayTop = Y(-widthFeet / 2);
+        var runwayBottom = Y(widthFeet / 2);
+        AddRectangle(runwayLeft, runwayTop, runwayRight, runwayBottom, Color.FromRgb(0x2A, 0x33, 0x44), Brushes.White);
+        if (end.RunwayStartFeet < 0)
+        {
+            AddRectangle(runwayLeft, runwayTop, X(0), runwayBottom, Color.FromRgb(0x1A, 0x20, 0x2C), null);
+        }
+
+        // Extended centerline before the runway, then the painted centerline.
+        AddDashedLine(X(situation.ViewStartFeet), centerY, runwayLeft, centerY, new SolidColorBrush(Color.FromArgb(0x50, 0xFF, 0xFF, 0xFF)));
+        AddDashedLine(X(0), centerY, runwayRight, centerY, new SolidColorBrush(Color.FromArgb(0xB0, 0xFF, 0xFF, 0xFF)));
+
+        // Threshold, aiming point bars, touchdown zone end.
+        GraphCanvas.Children.Add(new Line { X1 = X(0), Y1 = runwayTop, X2 = X(0), Y2 = runwayBottom, Stroke = Brushes.White, StrokeThickness = 3 });
+        var barLeft = X(situation.AimingPointFeet);
+        var barRight = Math.Max(X(situation.AimingPointFeet + AimingBarLengthFeet), barLeft + 3);
+        AddRectangle(barLeft, Y(-widthFeet * AimingBarOuter), barRight, Y(-widthFeet * AimingBarInner), Colors.White, null);
+        AddRectangle(barLeft, Y(widthFeet * AimingBarInner), barRight, Y(widthFeet * AimingBarOuter), Colors.White, null);
+        AddDashedLine(X(situation.TouchdownZoneEndFeet), runwayTop, X(situation.TouchdownZoneEndFeet), runwayBottom, Brushes.White);
+
+        var labelY = area.Top + 2;
+        AddText(X(0) + 3, labelY, $"THR {end.Designator}", 11);
+        AddText(barLeft + 3, labelY, "AIM", 11);
+        AddText(X(situation.TouchdownZoneEndFeet) + 3, labelY, "TDZ", 11);
+        AddText(runwayRight - 26, labelY, "END", 11);
+        AddText(area.Left + 6, labelY, end.Runway.AirportIcao, 11);
+
+        DrawRunwayPath(situation, X, Y, left, right);
+
+        // Aircraft at the cursor: a vertical guide, the glyph and its arrows, all at true angles.
+        var cursor = situation.Cursor;
+        var cursorX = Math.Clamp(X(situation.CursorAlong), left, right);
+        var cursorY = Y(situation.CursorCross);
+        AddLine(cursorX, top, cursorX, bottom, Brushes.White, 0.5);
+
+        if (cursor.WindSpeedKnots >= 0.5)
+        {
+            // Pointing the way the wind blows, ending just short of the aircraft.
+            var windAngle = RunwayGeometry.AngleDifference(cursor.WindDirectionTrue + 180, end.HeadingTrue);
+            var length = 12 + 36 * Math.Min(1, cursor.WindSpeedKnots / 30);
+            var (dx, dy) = Direction(windAngle);
+            AddArrow(cursorX - dx * (length + 14), cursorY - dy * (length + 14), cursorX - dx * 14, cursorY - dy * 14, WindArrowBrush);
+        }
+
+        AddArrowFrom(cursorX, cursorY, RunwayGeometry.AngleDifference(cursor.HeadingTrue, end.HeadingTrue), 42, Brushes.White);
+        if (cursor.GroundSpeedKnots >= 2)
+        {
+            AddArrowFrom(cursorX, cursorY, RunwayGeometry.AngleDifference(cursor.TrackTrue, end.HeadingTrue), 16 + 44 * Math.Min(1, cursor.GroundSpeedKnots / 160), TrackArrowBrush);
+        }
+
+        var aircraft = new System.Windows.Shapes.Path
+        {
+            Data = AircraftGeometry,
+            Fill = Brushes.White,
+            Stroke = new SolidColorBrush(Color.FromRgb(0x07, 0x11, 0x1F)),
+            StrokeThickness = 1,
+            RenderTransform = new TransformGroup
+            {
+                Children =
+                {
+                    new RotateTransform(RunwayGeometry.AngleDifference(cursor.HeadingTrue, end.HeadingTrue)),
+                    new TranslateTransform(cursorX, cursorY),
+                },
+            },
+            IsHitTestVisible = false,
+        };
+        GraphCanvas.Children.Add(aircraft);
+
+        var fromAim = situation.CursorAlong - situation.AimingPointFeet;
+        var edgeMarker = situation.CursorAlong < situation.ViewStartFeet ? "◀ " : situation.CursorAlong > situation.ViewEndFeet ? "▶ " : "";
+        AddValueLabel(Math.Min(cursorX + 8, right - 90), top, $"{edgeMarker}{fromAim:+0;-0;0} ft AIM", Colors.White);
+
+        AddText(left, textY, $"{end.Name}  ·  {fromAim:+0;-0;0} ft from AIM  ·  {FormatCross(situation.CursorCross)}  ·  {FormatMotion(cursor, end)}", 12);
+        AddRunwayPanelResizeGrip(area);
+    }
+
+    /// <summary>The aircraft's path over the runway end: dotted airborne, solid on the ground, ✕ at touchdowns.</summary>
+    private void DrawRunwayPath(RunwaySituation situation, Func<double, double> x, Func<double, double> y, double left, double right)
+    {
+        PointCollection? segment = null;
+        bool segmentOnGround = false;
+
+        void Flush()
+        {
+            if (segment is { Count: > 1 })
+            {
+                segment.Freeze();
+                GraphCanvas.Children.Add(new Polyline
+                {
+                    Points = segment,
+                    Stroke = RunwayPathBrush,
+                    StrokeThickness = segmentOnGround ? 2 : 1.5,
+                    StrokeDashArray = segmentOnGround ? null : new DoubleCollection { 2, 2 },
+                    IsHitTestVisible = false,
+                });
+            }
+
+            segment = null;
+        }
+
+        foreach (var point in situation.Path)
+        {
+            var px = x(point.Along);
+            if (px < left || px > right)
+            {
+                Flush();
+                continue;
+            }
+
+            var screenPoint = new Point(px, y(point.Cross));
+            if (segment is null || point.StartsSegment || point.OnGround != segmentOnGround)
+            {
+                // Keep the style change continuous: the new segment starts where the previous one ended.
+                var previousEnd = segment is { Count: > 0 } && !point.StartsSegment ? segment[^1] : (Point?)null;
+                Flush();
+                segment = [];
+                segmentOnGround = point.OnGround;
+                if (previousEnd is Point joint)
+                {
+                    segment.Add(joint);
+                }
+            }
+
+            segment.Add(screenPoint);
+        }
+
+        Flush();
+
+        if (_viewModel.TouchdownVisible)
+        {
+            foreach (var point in situation.Path.Where(point => point.Touchdown))
+            {
+                var px = x(point.Along);
+                var py = y(point.Cross);
+                if (px >= left && px <= right)
+                {
+                    GraphCanvas.Children.Add(new Line { X1 = px - 5, Y1 = py - 5, X2 = px + 5, Y2 = py + 5, Stroke = Brushes.Yellow, StrokeThickness = 2, IsHitTestVisible = false });
+                    GraphCanvas.Children.Add(new Line { X1 = px - 5, Y1 = py + 5, X2 = px + 5, Y2 = py - 5, Stroke = Brushes.Yellow, StrokeThickness = 2, IsHitTestVisible = false });
+                }
+            }
+        }
+    }
+
+    /// <summary>A thin strip over the panel's top edge: drag it to resize the panel (and with it the graph).</summary>
+    private void AddRunwayPanelResizeGrip(Rect area)
+    {
+        var grip = new Rectangle { Width = area.Width, Height = 8, Fill = Brushes.Transparent, Cursor = Cursors.SizeNS };
+        Canvas.SetLeft(grip, area.Left);
+        Canvas.SetTop(grip, area.Top - 4);
+        grip.MouseLeftButtonDown += (_, e) =>
+        {
+            _runwayPanelDrag = (e.GetPosition(GraphCanvas).Y, area.Height);
+            GraphCanvas.CaptureMouse();
+            e.Handled = true;
+        };
+        GraphCanvas.Children.Add(grip);
+    }
+
+    private static string FormatCross(double cross) =>
+        Math.Abs(cross) < 0.5 ? "on centerline" : $"{(cross > 0 ? "R" : "L")} {Math.Abs(cross):0} ft";
+
+    /// <summary>Heading, track, ground speed, AGL and wind; with a runway, the wind's cross/head components too.</summary>
+    private static string FormatMotion(PositionSample sample, RunwayEnd? end)
+    {
+        var text = $"HDG {sample.HeadingTrue:000}°T  ·  TRK {sample.TrackTrue:000}°T  ·  GS {sample.GroundSpeedKnots:0} kt  ·  AGL {sample.HeightAglFeet:0} ft  ·  Wind {sample.WindDirectionTrue:000}°T/{sample.WindSpeedKnots:0} kt";
+        if (end is null || sample.WindSpeedKnots < 0.5)
+        {
+            return text;
+        }
+
+        // Positive relative angle: wind from the right of the runway direction.
+        var relative = RunwayGeometry.AngleDifference(sample.WindDirectionTrue, end.HeadingTrue) * Math.PI / 180;
+        var crosswind = sample.WindSpeedKnots * Math.Sin(relative);
+        var headwind = sample.WindSpeedKnots * Math.Cos(relative);
+        return $"{text} (XW {Math.Abs(crosswind):0} {(crosswind >= 0 ? "R" : "L")}, {(headwind >= 0 ? "HW" : "TW")} {Math.Abs(headwind):0})";
+    }
+
+    /// <summary>Screen direction of an angle relative to the runway (0 = landing direction = right; positive = clockwise).</summary>
+    private static (double Dx, double Dy) Direction(double relativeDegrees)
+    {
+        var radians = relativeDegrees * Math.PI / 180;
+        return (Math.Cos(radians), Math.Sin(radians));
+    }
+
+    private void AddArrowFrom(double x, double y, double relativeDegrees, double length, Brush brush)
+    {
+        var (dx, dy) = Direction(relativeDegrees);
+        AddArrow(x, y, x + dx * length, y + dy * length, brush);
+    }
+
+    private void AddArrow(double x1, double y1, double x2, double y2, Brush brush)
+    {
+        GraphCanvas.Children.Add(new Line { X1 = x1, Y1 = y1, X2 = x2, Y2 = y2, Stroke = brush, StrokeThickness = 2, IsHitTestVisible = false });
+
+        var angle = Math.Atan2(y2 - y1, x2 - x1);
+        const double headLength = 7;
+        const double headSpread = 0.45;
+        GraphCanvas.Children.Add(new Polygon
+        {
+            Points =
+            [
+                new Point(x2, y2),
+                new Point(x2 - headLength * Math.Cos(angle - headSpread), y2 - headLength * Math.Sin(angle - headSpread)),
+                new Point(x2 - headLength * Math.Cos(angle + headSpread), y2 - headLength * Math.Sin(angle + headSpread)),
+            ],
+            Fill = brush,
+            IsHitTestVisible = false,
+        });
+    }
+
+    private void AddRectangle(double x1, double y1, double x2, double y2, Color fill, Brush? stroke)
+    {
+        var rectangle = new Rectangle
+        {
+            Width = Math.Max(0, Math.Abs(x2 - x1)),
+            Height = Math.Max(0, Math.Abs(y2 - y1)),
+            Fill = new SolidColorBrush(fill),
+            Stroke = stroke,
+            StrokeThickness = stroke is null ? 0 : 1,
+            IsHitTestVisible = false,
+        };
+        Canvas.SetLeft(rectangle, Math.Min(x1, x2));
+        Canvas.SetTop(rectangle, Math.Min(y1, y2));
+        GraphCanvas.Children.Add(rectangle);
     }
 
     /// <summary>

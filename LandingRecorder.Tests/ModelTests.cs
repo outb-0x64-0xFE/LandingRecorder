@@ -130,6 +130,50 @@ public class ModelTests
     }
 
     [Fact]
+    public void RecordingRoundTripsPositionsAndRunways()
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"recording-test-{Guid.NewGuid():N}.json");
+        try
+        {
+            var position = new PositionSample(47.1, 8.2, 161.5, -150, 30, 240, 14, 12.5, false);
+            var runway = new RunwayInfo("LSZH", "16", "34", 47.4, 8.5, 154.2, 12139, 197, 0, 500);
+            new Recording(
+                new Dictionary<string, string>(),
+                [
+                    new DataPoint(0.0, new Dictionary<string, double>(), Position: position),
+                    new DataPoint(0.1, new Dictionary<string, double>()),
+                ],
+                [runway]).Save(path);
+
+            var loaded = Recording.Load(path);
+            Assert.Equal(position, loaded.Points[0].Position);
+            Assert.Null(loaded.Points[1].Position);
+            Assert.Equal(runway, Assert.Single(loaded.Runways!));
+
+            // Without runway data neither key is written.
+            new Recording(new Dictionary<string, string>(), [new DataPoint(0.0, new Dictionary<string, double>())]).Save(path);
+            var json = File.ReadAllText(path);
+            Assert.DoesNotContain("Position", json);
+            Assert.DoesNotContain("Runways", json);
+            Assert.Null(Recording.Load(path).Runways);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public void RunwaySituationSettingsDefaults()
+    {
+        var settings = new AppSettings();
+        Assert.True(settings.RecordRunwaySituation);
+        Assert.Equal(500, settings.AirportLookupMaxHeightFeet);
+        Assert.Equal(AimingPointStandard.Auto, settings.AimingPointStandard);
+        Assert.Contains("\"Fixed\"", System.Text.Json.JsonSerializer.Serialize(settings with { AimingPointStandard = AimingPointStandard.Fixed }));
+    }
+
+    [Fact]
     public void LoadingOldFormatRecordingFails()
     {
         var path = Path.Combine(Path.GetTempPath(), $"recording-test-{Guid.NewGuid():N}.json");

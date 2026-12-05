@@ -121,6 +121,48 @@
                         <TextBlock Style="{StaticResource Hint}" Text="Recordings are saved here automatically when they stop, and Load/Save open here. Leave empty for the program's folder." />
                     </StackPanel>
                 </Border>
+
+                <Border Style="{StaticResource Section}">
+                    <StackPanel>
+                        <TextBlock Text="Runway situation" Style="{StaticResource SectionHeader}" />
+                        <CheckBox IsChecked="{Binding RecordRunwaySituation, Mode=TwoWay}" Margin="0,0,0,8">
+                            <TextBlock Text="Record position, wind and nearby runways" Margin="0" />
+                        </CheckBox>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="140" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                            </Grid.RowDefinitions>
+                            <TextBlock Grid.Row="0" Grid.Column="0" Text="Look up airports below AGL (ft)" TextWrapping="Wrap" />
+                            <TextBox Grid.Row="0" Grid.Column="1" Text="{Binding AirportLookupHeightText, UpdateSourceTrigger=PropertyChanged}"
+                                     IsEnabled="{Binding RecordRunwaySituation}"
+                                     ToolTip="Nearby airports' runways are fetched every 30 s (or after moving a few km) only while at or below this height" />
+                            <TextBlock Grid.Row="1" Grid.Column="0" Text="Aiming point" />
+                            <ComboBox Grid.Row="1" Grid.Column="1" ItemsSource="{x:Static vm:SettingsViewModel.AimingPointStandardOptions}"
+                                      SelectedIndex="{Binding AimingPointStandardIndex, Mode=TwoWay}"
+                                      ToolTip="Where the aiming point markings start, from the landing threshold. ICAO: 150/250/300/400 m for landing distance &lt;800/&lt;1200/&lt;2400/longer (m)." />
+                            <TextBlock Grid.Row="2" Grid.Column="0" Text="Aiming point distance (ft)" />
+                            <TextBox Grid.Row="2" Grid.Column="1" Text="{Binding AimingPointFixedText, UpdateSourceTrigger=PropertyChanged}"
+                                     IsEnabled="{Binding IsAimingPointFixed}" />
+                            <TextBlock Grid.Row="3" Grid.Column="0" Text="Touchdown zone (ft)" />
+                            <TextBox Grid.Row="3" Grid.Column="1" Text="{Binding TouchdownZoneLengthText, UpdateSourceTrigger=PropertyChanged}"
+                                     ToolTip="Length from the threshold; at most half the landing distance on short runways" />
+                            <TextBlock Grid.Row="4" Grid.Column="0" Text="Show before runway (ft)" />
+                            <TextBox Grid.Row="4" Grid.Column="1" Text="{Binding RunwayMarginBeforeText, UpdateSourceTrigger=PropertyChanged}" />
+                            <TextBlock Grid.Row="5" Grid.Column="0" Text="Show after runway (ft)" />
+                            <TextBox Grid.Row="5" Grid.Column="1" Text="{Binding RunwayMarginAfterText, UpdateSourceTrigger=PropertyChanged}" />
+                        </Grid>
+                        <TextBlock Style="{StaticResource Hint}" Text="Markings, zone and margins only affect the runway view, so they apply to old recordings too." />
+                    </StackPanel>
+                </Border>
             </StackPanel>
         </ScrollViewer>
 

@@ -17,6 +17,7 @@
     <Compile Include="..\Models\PlotLineSettings.cs" Link="Linked\PlotLineSettings.cs" />
     <Compile Include="..\Models\DataPoint.cs" Link="Linked\DataPoint.cs" />
     <Compile Include="..\Models\Recording.cs" Link="Linked\Recording.cs" />
+    <Compile Include="..\Models\Runway.cs" Link="Linked\Runway.cs" />
     <Compile Include="..\WindowVideoCapture\AppLogger.cs" Link="Linked\AppLogger.cs" />
   </ItemGroup>
 

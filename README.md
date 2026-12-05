@@ -21,6 +21,7 @@ After the flight, the data is drawn as a graph on top of the video. Drag across 
   - [Recording a landing](#recording-a-landing)
   - [Output files](#output-files)
   - [Reviewing a recording](#reviewing-a-recording)
+  - [Runway view](#runway-view)
   - [The "Data & Scale" legend](#the-data--scale-legend)
   - [Adjusting line scales on the graph](#adjusting-line-scales-on-the-graph)
   - [Magnifier](#magnifier)
@@ -145,7 +146,9 @@ When a recording stops, its files are saved automatically to the **Save recordin
 
 If video recording is turned off in Settings, or the simulator window can't be found, only the `.json` file is written. Nothing is saved if no data points were recorded.
 
-The JSON file stores **raw values exactly as received** (`{"Variables": {name: units}, "Points": [{"TimeSeconds", "Values": {...}, "TouchdownSim"?}]}`). Formulas are applied only when the data is displayed. This means you can change a line's formula, scale or color later and every old recording redraws with the new settings.
+The JSON file stores **raw values exactly as received** (`{"Variables": {name: units}, "Points": [{"TimeSeconds", "Values": {...}, "TouchdownSim"?, "Position"?}], "Runways"?}`). Formulas are applied only when the data is displayed. This means you can change a line's formula, scale or color later and every old recording redraws with the new settings.
+
+With **Record runway situation** on (the default), each point also has a `Position` (latitude/longitude, true heading, ground velocity north/east, wind, height above ground, on-ground flag), and the file lists the geometry of the runways near the flight under `Runways`. These are recorded no matter which plot lines are configured, and are used by the [runway view](#runway-view).
 
 ### Reviewing a recording
 
@@ -158,6 +161,24 @@ When a recording stops, or when you **Load** a file, the graph shows the data. I
 
 Each line is scaled independently. Every line has its own minimum–maximum range mapped onto the full height of the graph. Values outside a line's range are drawn at the top or bottom edge, so a spike never goes off the graph.
 
+### Runway view
+
+![Runway view at touchdown on LIRF 07: the aircraft 589 ft past the aiming point, 3 ft right of the centerline](docs/screenshots/runway-view.png)
+
+When the data contains positions (see **Record runway situation** in [Settings](#settings)), a top-down view of the runway appears in a band under the graph, and the graph gets shorter to make room for it. The runway is drawn left to right in the landing direction, from a margin before its start to a margin past its far end:
+
+- the runway outline, with any displaced threshold shaded darker, and the dashed centerline, extended before the runway;
+- the **threshold** (`THR` plus the runway designator), the **aiming point** bars (`AIM`, the "captain bars"), the end of the **touchdown zone** (`TDZ`) and the runway **end** (`END`). The airport is named on the left;
+- the aircraft's **path** over this runway: dotted while airborne, solid on the ground, with a yellow **✕** at each touchdown (hidden together with the touchdown marker);
+- the **aircraft** at the cursor, rotated to its heading, with a white **heading** arrow, a green **ground track** arrow (longer for higher ground speed) and an orange **wind** arrow pointing the way the wind blows (longer for stronger wind). The arrows are drawn at their true angles relative to the runway, so the crab angle and drift look the way they are;
+- a label above the aircraft with its distance from the aiming point (`+420 ft AIM` is past the bars, negative is before them), and a line of text with the runway, the distance from the aiming point, the offset from the centerline (`L`/`R`), true heading and track, ground speed, height above ground and the wind with its crosswind (`XW`, from left or right) and headwind/tailwind (`HW`/`TW`) components.
+
+The view always shows **the runway the cursor point is about**. A point counts as being about a runway when it is below 1500 ft above ground, within 45° of the runway heading, and within half a nautical mile of the extended centerline, from 5 NM before the runway up to 2000 ft past its end. With parallel runways, the closest centerline wins. So after a go-around and a landing on another runway, scrubbing across the recording switches the view automatically. Where the cursor is not about any runway, for example a recording started in cruise, the view says **No runway near the cursor**. If the aircraft is beyond the edge of the view, the aircraft is pinned to that edge and the label shows ◀ or ▶.
+
+Across the runway, distances are magnified so that small deviations from the centerline are visible; along the runway the scale is true. **Scroll the mouse wheel** over the view to zoom across the runway, and **right-click** it to reset. **Drag the top edge** of the view to make it taller or shorter. The **Runway** row in the legend shows or hides it.
+
+Runway positions come from the simulator's airport database. The aiming point and touchdown zone are not in that database, so they are placed by the standard chosen in Settings (FAA, ICAO by runway length, or a fixed distance). Distances are measured from the aircraft's reference point (close to its center of gravity), not the main gear.
+
 ### The "Data & Scale" legend
 
 The panel in the top-right corner of the graph (see the first screenshot) has one row per plot line:
@@ -166,7 +187,7 @@ The panel in the top-right corner of the graph (see the first screenshot) has on
 - the line's **current range**, for example `±20.0°` or `0.0–100.0 ft`. **Scroll the mouse wheel over the range** to zoom that line in (wheel up) or out (wheel down) by 10% per notch. Which end of the range moves depends on the line's *Scroll scaling* setting: both ends, min only, or max only;
 - a **checkbox** to show or hide the line.
 
-The last row, **Touchdown**, shows or hides the touchdown marker.
+The **Touchdown** row shows or hides the touchdown marker, and the **Runway** row shows or hides the [runway view](#runway-view).
 
 A row is **dimmed** when its line can't be drawn for the loaded data. For example, the recording doesn't contain that variable, or recorded it in different units. Hover over the dimmed row to see the reason.
 
@@ -220,6 +241,16 @@ Changes in the Settings dialog apply only when you press **OK**, and are saved t
 - **Start below AGL (ft)**: auto-capture starts when the aircraft descends through this height above ground.
 - **Stop after touchdown (s)**: auto-capture stops this many seconds after touchdown.
 - **Save recordings to**: the folder where recordings (`.json` and `.mp4`) are saved automatically when they stop. **Load** and **Save** also open in this folder. By default it is the program's folder. Use **Browse…** to pick a folder, or clear the field to go back to the default. The folder is created when a recording starts, if it doesn't exist yet.
+
+**Runway situation**
+
+- **Record position, wind and nearby runways**: records the data for the [runway view](#runway-view) on every point, regardless of the plot lines. On by default.
+- **Look up airports below AGL (ft)**: while the aircraft is at or below this height (500 ft by default), the app asks the simulator for nearby airports every 30 seconds while moving (not while parked), or sooner after moving a few km, and fetches the runways of any airport within 15 km it hasn't seen yet. Above this height no lookups are made. When a recording stops while runway data is still arriving, saving waits up to 2 seconds for it.
+- **Aiming point**: where the aiming point bars start, measured from the landing threshold. **Auto** uses the ICAO rule by landing distance: 150 m (under 800 m), 250 m (under 1200 m), 300 m (under 2400 m) or 400 m. **FAA** uses 1000 ft. **Fixed distance** uses the **Aiming point distance (ft)** field.
+- **Touchdown zone (ft)**: length of the touchdown zone from the threshold, 3000 ft by default. On short runways it is limited to half the landing distance.
+- **Show before runway (ft)** / **Show after runway (ft)**: how far before the start and past the end of the runway the view reaches (2000 ft and 1000 ft by default).
+
+The marking, touchdown zone and margin settings only change how the view is drawn, so they apply to old recordings too.
 
 **Plot lines**: see the next section.
 
@@ -289,7 +320,7 @@ When you load a recording, each line is matched against the recorded variables a
 | `LandingRecorder.csproj` | The WPF application (.NET 8, `net8.0-windows10.0.19041.0`). |
 | `WindowVideoCapture/` | Class library for window capture (Windows.Graphics.Capture + Direct3D 11), H.264/AAC encoding (Media Foundation), process-loopback audio capture, and the logger. Does not use SimConnect. |
 | `VideoCaptureManualTest/` | Console harness that records a test window to check the capture/encoding pipeline. |
-| `LandingRecorder.Tests/` | xUnit tests for the formula engine, settings and recording models, and log rotation. |
+| `LandingRecorder.Tests/` | xUnit tests for the formula engine, settings and recording models, runway geometry, and log rotation. |
 | `docs/screenshots/` | Images used in this README. |
 
 See [CLAUDE.md](CLAUDE.md) for a detailed description of the architecture.

@@ -26,6 +26,13 @@ public sealed class SettingsViewModel : ObservableObject
     private string _autoStartHeightText;
     private string _autoStopDelayText;
     private string _recordingsFolder;
+    private bool _recordRunwaySituation;
+    private string _airportLookupHeightText;
+    private int _aimingPointStandardIndex;
+    private string _aimingPointFixedText;
+    private string _touchdownZoneLengthText;
+    private string _runwayMarginBeforeText;
+    private string _runwayMarginAfterText;
     private string? _errorText;
     private PlotLineEditorViewModel? _selectedPlotLine;
 
@@ -62,6 +69,13 @@ public sealed class SettingsViewModel : ObservableObject
         _autoStartHeightText = Format(current.AutoStartHeightFeet);
         _autoStopDelayText = Format(current.AutoStopDelayAfterTouchdownSeconds);
         _recordingsFolder = current.GetRecordingsFolder();
+        _recordRunwaySituation = current.RecordRunwaySituation;
+        _airportLookupHeightText = Format(current.AirportLookupMaxHeightFeet);
+        _aimingPointStandardIndex = (int)current.AimingPointStandard;
+        _aimingPointFixedText = Format(current.AimingPointFixedFeet);
+        _touchdownZoneLengthText = Format(current.TouchdownZoneLengthFeet);
+        _runwayMarginBeforeText = Format(current.RunwayViewMarginBeforeFeet);
+        _runwayMarginAfterText = Format(current.RunwayViewMarginAfterFeet);
 
         foreach (var line in current.PlotLines)
         {
@@ -178,6 +192,62 @@ public sealed class SettingsViewModel : ObservableObject
         set { if (SetProperty(ref _recordingsFolder, value)) Validate(); }
     }
 
+    // --- Runway situation ---
+    /// <summary>Display texts for <see cref="AimingPointStandard"/>, in enum order.</summary>
+    public static IReadOnlyList<string> AimingPointStandardOptions { get; } =
+        ["Auto (ICAO, by runway length)", "FAA (1000 ft)", "Fixed distance"];
+
+    public bool RecordRunwaySituation
+    {
+        get => _recordRunwaySituation;
+        set { if (SetProperty(ref _recordRunwaySituation, value)) Validate(); }
+    }
+
+    public string AirportLookupHeightText
+    {
+        get => _airportLookupHeightText;
+        set { if (SetProperty(ref _airportLookupHeightText, value)) Validate(); }
+    }
+
+    public int AimingPointStandardIndex
+    {
+        get => _aimingPointStandardIndex;
+        set
+        {
+            if (SetProperty(ref _aimingPointStandardIndex, value))
+            {
+                OnPropertyChanged(nameof(IsAimingPointFixed));
+                Validate();
+            }
+        }
+    }
+
+    public bool IsAimingPointFixed => AimingPointStandardIndex == (int)AimingPointStandard.Fixed;
+
+    public string AimingPointFixedText
+    {
+        get => _aimingPointFixedText;
+        set { if (SetProperty(ref _aimingPointFixedText, value)) Validate(); }
+    }
+
+    public string TouchdownZoneLengthText
+    {
+        get => _touchdownZoneLengthText;
+        set { if (SetProperty(ref _touchdownZoneLengthText, value)) Validate(); }
+    }
+
+    public string RunwayMarginBeforeText
+    {
+        get => _runwayMarginBeforeText;
+        set { if (SetProperty(ref _runwayMarginBeforeText, value)) Validate(); }
+    }
+
+    public string RunwayMarginAfterText
+    {
+        get => _runwayMarginAfterText;
+        set { if (SetProperty(ref _runwayMarginAfterText, value)) Validate(); }
+    }
+
     public string? ErrorText
     {
         get => _errorText;
@@ -211,6 +281,13 @@ public sealed class SettingsViewModel : ObservableObject
             AutoStartHeightFeet = Parse(AutoStartHeightText),
             AutoStopDelayAfterTouchdownSeconds = Parse(AutoStopDelayText),
             RecordingsFolder = ToStoredRecordingsFolder(RecordingsFolder),
+            RecordRunwaySituation = RecordRunwaySituation,
+            AirportLookupMaxHeightFeet = Parse(AirportLookupHeightText),
+            AimingPointStandard = (AimingPointStandard)AimingPointStandardIndex,
+            AimingPointFixedFeet = Parse(AimingPointFixedText),
+            TouchdownZoneLengthFeet = Parse(TouchdownZoneLengthText),
+            RunwayViewMarginBeforeFeet = Parse(RunwayMarginBeforeText),
+            RunwayViewMarginAfterFeet = Parse(RunwayMarginAfterText),
             PlotLines = PlotLines.Select(line => line.ToSettings()).ToList(),
         };
     }
@@ -226,6 +303,15 @@ public sealed class SettingsViewModel : ObservableObject
                 ? "Stop delay must be zero or a positive number of seconds."
             : !string.IsNullOrWhiteSpace(RecordingsFolder) && !IsValidFolderPath(RecordingsFolder.Trim())
                 ? "Recordings folder must be a full path, e.g. D:\\Recordings."
+            : !TryParse(AirportLookupHeightText, out var lookupHeight) || lookupHeight <= 0
+                ? "Airport lookup height must be a positive number of feet."
+            : !TryParse(AimingPointFixedText, out var aimingPoint) || aimingPoint < 0
+                ? "Aiming point distance must be zero or a positive number of feet."
+            : !TryParse(TouchdownZoneLengthText, out var touchdownZone) || touchdownZone <= 0
+                ? "Touchdown zone length must be a positive number of feet."
+            : !TryParse(RunwayMarginBeforeText, out var marginBefore) || marginBefore < 0
+                || !TryParse(RunwayMarginAfterText, out var marginAfter) || marginAfter < 0
+                ? "Runway view margins must be zero or a positive number of feet."
             : ValidatePlotLines();
     }
 

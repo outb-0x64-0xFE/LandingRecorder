@@ -33,6 +33,29 @@ public sealed record AppSettings
     public string GetRecordingsFolder() =>
         string.IsNullOrWhiteSpace(RecordingsFolder) ? AppContext.BaseDirectory : RecordingsFolder;
 
+    /// <summary>
+    /// Records aircraft position, heading, ground velocity and wind on every point (regardless of the plot lines)
+    /// plus the geometry of nearby runways, for the top-down runway view.
+    /// </summary>
+    public bool RecordRunwaySituation { get; init; } = true;
+
+    /// <summary>Nearby airports are looked up (every 30 s or few km) only while at or below this height AGL.</summary>
+    public double AirportLookupMaxHeightFeet { get; init; } = 500;
+
+    public AimingPointStandard AimingPointStandard { get; init; } = AimingPointStandard.Auto;
+
+    /// <summary>Aiming point distance from the threshold when <see cref="AimingPointStandard"/> is Fixed.</summary>
+    public double AimingPointFixedFeet { get; init; } = 1000;
+
+    /// <summary>Touchdown zone length from the threshold; capped at half the landing distance on short runways.</summary>
+    public double TouchdownZoneLengthFeet { get; init; } = 3000;
+
+    /// <summary>How much of the approach before the runway's start the runway view shows.</summary>
+    public double RunwayViewMarginBeforeFeet { get; init; } = 2000;
+
+    /// <summary>How much beyond the runway's far end the runway view shows.</summary>
+    public double RunwayViewMarginAfterFeet { get; init; } = 1000;
+
     /// <summary>Plotted lines; the union of their variables is what gets requested from SimConnect and recorded.</summary>
     public IReadOnlyList<PlotLineSettings> PlotLines { get; init; } = DefaultPlotLines;
 
