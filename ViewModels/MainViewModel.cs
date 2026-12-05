@@ -49,6 +49,9 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     private DateTime _lastAirportLookupUtc = DateTime.MinValue;
     private PositionSample? _lastAirportLookupPosition;
     private bool _airportLookupActive;
+    // Set once the landing is under way (threshold crossed or touchdown): no lookups until climbing above the
+    // lookup height again, since the runways are known by then and lookups during the rollout only cost the sim.
+    private bool _airportLookupLanded;
     // A stopped recording's auto-save, held back briefly while runway data is still arriving.
     private string? _deferredSavePath;
     private DateTime _deferredSaveDeadlineUtc;
@@ -534,15 +537,29 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     private static string FormatSigned(double value) => value.ToString("+0;-0;0");
 
-    /// <summary>While low enough, asks the sim for nearby airports every 30 s or after moving a few km.</summary>
-    private void LookUpAirportsIfDue(PositionSample? position)
+    /// <summary>
+    /// While low enough, asks the sim for nearby airports every 30 s or after moving a few km — but not once the
+    /// threshold is crossed or the aircraft touched down, until it climbs above the lookup height again (go-around).
+    /// </summary>
+    private void LookUpAirportsIfDue(PositionSample? position, bool isTouchdownSim)
     {
-        var active = _settings.RecordRunwaySituation && _simConnectService.IsConnected && position is not null
+        var lowEnough = _settings.RecordRunwaySituation && _simConnectService.IsConnected && position is not null
             && position.HeightAglFeet <= _settings.AirportLookupMaxHeightFeet;
+        if (position is not null && position.HeightAglFeet > _settings.AirportLookupMaxHeightFeet)
+        {
+            _airportLookupLanded = false;
+        }
+        else if (lowEnough && !_airportLookupLanded && (isTouchdownSim || IsPastTrackedThreshold()))
+        {
+            _airportLookupLanded = true;
+            AppLogger.WriteLine($"Runway search stopped for this landing: {(isTouchdownSim ? "touchdown" : "threshold crossed")}.");
+        }
+
+        var active = lowEnough && !_airportLookupLanded;
         if (active != _airportLookupActive)
         {
             _airportLookupActive = active;
-            if (_settings.RecordRunwaySituation && position is not null)
+            if (_settings.RecordRunwaySituation && position is not null && (active || !lowEnough))
             {
                 AppLogger.WriteLine(active
                     ? $"Runway search active: at {position.HeightAglFeet:0} ft AGL (lookups at or below {_settings.AirportLookupMaxHeightFeet:0} ft)."
@@ -567,6 +584,17 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             _lastAirportLookupUtc = now;
             _lastAirportLookupPosition = position;
         }
+    }
+
+    /// <summary>True if the latest recorded point is tracking a runway end and is past its landing threshold.</summary>
+    private bool IsPastTrackedThreshold()
+    {
+        if (!IsRecording || _runwayTrack.Assignments is not [.., int endIndex] || _points[^1].Position is not { } sample)
+        {
+            return false;
+        }
+
+        return _runwayTrack.Ends[endIndex].Project(sample.Latitude, sample.Longitude).Along >= 0;
     }
 
     private void Reset()
@@ -614,7 +642,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         }
 
         var position = _simConnectService.LatestPosition;
-        LookUpAirportsIfDue(position);
+        LookUpAirportsIfDue(position, isTouchdownSim);
 
         if (IsRecording)
         {
