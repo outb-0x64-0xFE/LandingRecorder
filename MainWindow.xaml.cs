@@ -103,7 +103,10 @@ public partial class MainWindow : Window
             case nameof(MainViewModel.VideoSource):
                 if (_viewModel.VideoSource is null)
                 {
+                    // Stop() alone (or the binding nulling Source) leaves the last rendered frame
+                    // on screen; Close() releases the media and clears the video surface.
                     VideoPlayer.Stop();
+                    VideoPlayer.Close();
                     _videoTimer.Stop();
                 }
                 ClearMagnifier();
