@@ -390,9 +390,8 @@ public sealed class SimConnectService : IDisposable
             .ToList();
 
         _knownRunways.AddRange(runways);
-        AppLogger.WriteLine(runways.Count == 0
-            ? $"Airport {airport.Icao}: no runways."
-            : $"Airport {airport.Icao} runways: {string.Join(", ", runways.Select(r => $"{r.PrimaryDesignator}/{r.SecondaryDesignator} {r.LengthFeet:0}x{r.WidthFeet:0} ft hdg {r.HeadingTrue:0.0}T thr {r.PrimaryDisplacedThresholdFeet:0}/{r.SecondaryDisplacedThresholdFeet:0} ft"))}");
+        if (runways.Count > 0)
+            AppLogger.WriteLine($"Airport {airport.Icao} runways: {string.Join(", ", runways.Select(r => $"{r.PrimaryDesignator}/{r.SecondaryDesignator} {r.LengthFeet:0}x{r.WidthFeet:0} ft hdg {r.HeadingTrue:0.0}T thr {r.PrimaryDisplacedThresholdFeet:0}/{r.SecondaryDisplacedThresholdFeet:0} ft"))}");
     }
 
     /// <summary>Forgets requests that never completed, so they don't hold up a save and can be retried.</summary>
