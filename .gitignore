@@ -50,3 +50,6 @@ Desktop.ini
 
 # Local landing analysis script
 /analyze.py
+
+# Local code review notes
+/code-review.txt
