@@ -1,0 +1,263 @@
+<!-- The plot lines editor (line list + the selected line's editor), shared by the Settings window (default plot
+     lines) and the recording plot lines window. DataContext: a PlotLinesEditorViewModel. -->
+<UserControl x:Class="LandingRecorder.PlotLinesEditorView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:vm="clr-namespace:LandingRecorder.ViewModels">
+    <UserControl.Resources>
+        <ResourceDictionary Source="SettingsStyles.xaml" />
+    </UserControl.Resources>
+
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="160" />
+            <ColumnDefinition Width="12" />
+            <ColumnDefinition Width="*" />
+        </Grid.ColumnDefinitions>
+
+        <TextBlock Grid.ColumnSpan="3" Text="Plot lines" Style="{StaticResource SectionHeader}" />
+
+        <!-- Line list -->
+        <DockPanel Grid.Row="1" Grid.Column="0">
+            <!-- Narrow fixed-width arrows so Add/Remove get the room their text needs. -->
+            <DockPanel DockPanel.Dock="Bottom" Margin="0,8,0,0">
+                <Button DockPanel.Dock="Right" Content="▼" Width="26" Command="{Binding MovePlotLineDownCommand}" Padding="0" ToolTip="Move down" />
+                <Button DockPanel.Dock="Right" Content="▲" Width="26" Command="{Binding MovePlotLineUpCommand}" Margin="0,0,4,0" Padding="0" ToolTip="Move up" />
+                <UniformGrid Rows="1" Margin="0,0,4,0">
+                    <Button Content="Add" Command="{Binding AddPlotLineCommand}" Margin="0,0,4,0" Padding="0" />
+                    <Button Content="Remove" Command="{Binding RemovePlotLineCommand}" Padding="0" />
+                </UniformGrid>
+            </DockPanel>
+            <ListBox ItemsSource="{Binding PlotLines}" SelectedItem="{Binding SelectedPlotLine, Mode=TwoWay}"
+                     Background="#0b1220" BorderBrush="#1f3150">
+                <ListBox.ItemTemplate>
+                    <DataTemplate DataType="{x:Type vm:PlotLineEditorViewModel}">
+                        <StackPanel Orientation="Horizontal">
+                            <Rectangle Width="16" Height="3" Margin="0,0,8,0" VerticalAlignment="Center"
+                                       Fill="{Binding Color, Converter={StaticResource HexToBrushConverter}}" />
+                            <TextBlock Text="{Binding Name}" Margin="0" Foreground="White" />
+                        </StackPanel>
+                    </DataTemplate>
+                </ListBox.ItemTemplate>
+            </ListBox>
+        </DockPanel>
+
+        <!-- Selected line editor -->
+        <ScrollViewer Grid.Row="1" Grid.Column="2" VerticalScrollBarVisibility="Auto"
+                      Visibility="{Binding HasSelectedPlotLine, Converter={StaticResource BoolToVisibility}}">
+            <StackPanel DataContext="{Binding SelectedPlotLine}" Margin="0,0,4,0">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="110" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+                    <TextBlock Grid.Row="0" Text="Name" />
+                    <TextBox Grid.Row="0" Grid.Column="1" Grid.ColumnSpan="2" Text="{Binding Name, UpdateSourceTrigger=PropertyChanged}" />
+                    <TextBlock Grid.Row="1" Text="Short name" />
+                    <TextBox Grid.Row="1" Grid.Column="1" Grid.ColumnSpan="2" Text="{Binding ShortName, UpdateSourceTrigger=PropertyChanged}"
+                             ToolTip="Shown in the Data &amp; Scale legend and the cursor value label" />
+                    <TextBlock Grid.Row="2" Text="Color" />
+                    <TextBox Grid.Row="2" Grid.Column="1" Text="{Binding Color, UpdateSourceTrigger=PropertyChanged}" ToolTip="#RRGGBB or #AARRGGBB" />
+                    <!-- Swatch button opening the palette popup. Hit-testing is off while the popup is open so the
+                         click that closes it (StaysOpen=False) can't immediately re-toggle it open. -->
+                    <ToggleButton x:Name="ColorPopupToggle" Grid.Row="2" Grid.Column="2" Margin="8,0,0,8" Cursor="Hand"
+                                  IsChecked="{Binding IsOpen, ElementName=ColorPopup, Mode=TwoWay}" ToolTip="Pick a color">
+                        <ToggleButton.Style>
+                            <Style TargetType="ToggleButton">
+                                <Setter Property="Template">
+                                    <Setter.Value>
+                                        <ControlTemplate TargetType="ToggleButton">
+                                            <Border x:Name="Swatch" Width="24" Height="18" CornerRadius="3" BorderBrush="#1f3150" BorderThickness="1"
+                                                    Background="{Binding Color, Converter={StaticResource HexToBrushConverter}}" />
+                                            <ControlTemplate.Triggers>
+                                                <Trigger Property="IsMouseOver" Value="True">
+                                                    <Setter TargetName="Swatch" Property="BorderBrush" Value="#eaf4ff" />
+                                                </Trigger>
+                                            </ControlTemplate.Triggers>
+                                        </ControlTemplate>
+                                    </Setter.Value>
+                                </Setter>
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding IsOpen, ElementName=ColorPopup}" Value="True">
+                                        <Setter Property="IsHitTestVisible" Value="False" />
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </ToggleButton.Style>
+                    </ToggleButton>
+                    <Popup x:Name="ColorPopup" PlacementTarget="{Binding ElementName=ColorPopupToggle}" Placement="Bottom"
+                           HorizontalOffset="-200" StaysOpen="False" AllowsTransparency="True" PopupAnimation="Fade">
+                        <Border Background="#12233c" BorderBrush="#1f3150" BorderThickness="1" CornerRadius="6" Padding="6">
+                            <ItemsControl ItemsSource="{x:Static vm:PlotLineEditorViewModel.ColorPalette}">
+                                <ItemsControl.ItemsPanel>
+                                    <ItemsPanelTemplate>
+                                        <UniformGrid Columns="8" />
+                                    </ItemsPanelTemplate>
+                                </ItemsControl.ItemsPanel>
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <Button Click="PaletteColor_Click" ToolTip="{Binding}" Cursor="Hand" Margin="2">
+                                            <Button.Template>
+                                                <ControlTemplate TargetType="Button">
+                                                    <Border x:Name="Swatch" Width="22" Height="22" CornerRadius="3" BorderBrush="#1f3150" BorderThickness="1"
+                                                            Background="{Binding Converter={StaticResource HexToBrushConverter}}" />
+                                                    <ControlTemplate.Triggers>
+                                                        <Trigger Property="IsMouseOver" Value="True">
+                                                            <Setter TargetName="Swatch" Property="BorderBrush" Value="#eaf4ff" />
+                                                            <Setter TargetName="Swatch" Property="BorderThickness" Value="2" />
+                                                        </Trigger>
+                                                    </ControlTemplate.Triggers>
+                                                </ControlTemplate>
+                                            </Button.Template>
+                                        </Button>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                        </Border>
+                    </Popup>
+                </Grid>
+
+                <DockPanel Margin="0,4,0,6">
+                    <Button DockPanel.Dock="Right" Content="Add variable" Command="{Binding AddVariableCommand}" />
+                    <TextBlock Text="Variables" Style="{StaticResource SectionHeader}" Margin="0" VerticalAlignment="Center" />
+                </DockPanel>
+                <ItemsControl ItemsSource="{Binding Variables}">
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate DataType="{x:Type vm:VariableEditorViewModel}">
+                            <!-- Two rows per variable so nothing gets squeezed away in a narrow window: the source and
+                                 its main choice (simvar / device) on top, its details (units / axis, scale) below.
+                                 The details wrap onto further lines rather than shrink. Plain TextBlocks set their
+                                 Foreground explicitly: the implicit TextBlock style doesn't reach into data templates. -->
+                            <Border BorderBrush="#1f3150" BorderThickness="0,0,0,1" Margin="0,0,0,8" Padding="0,0,0,2">
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="32" />
+                                        <ColumnDefinition Width="115" />
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="32" />
+                                    </Grid.ColumnDefinitions>
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
+                                    </Grid.RowDefinitions>
+
+                                    <!-- Row 1: label, source, main choice, remove -->
+                                    <TextBlock Grid.Column="0" Text="{Binding Label}" Foreground="#4ad7ff" FontWeight="SemiBold"
+                                               VerticalAlignment="Center" Margin="0,0,0,8" />
+                                    <ComboBox Grid.Column="1" ItemsSource="{x:Static vm:VariableEditorViewModel.SourceOptions}"
+                                              SelectedIndex="{Binding SourceIndex, Mode=TwoWay}" ToolTip="Where the value comes from" />
+
+                                    <!-- SimVar typed in (default plot lines) ... -->
+                                    <TextBox Grid.Column="2" Margin="8,0,0,8" Text="{Binding Name, UpdateSourceTrigger=PropertyChanged}"
+                                             Visibility="{Binding ShowSimVarText, Converter={StaticResource BoolToVisibility}}"
+                                             ToolTip="SimConnect simvar name, e.g. PLANE PITCH DEGREES" />
+                                    <!-- ... or picked from the recorded simvars with their recorded units (a recording's plot lines) -->
+                                    <ComboBox Grid.Column="2" Margin="8,0,0,8"
+                                              ItemsSource="{Binding SimVarOptions}" DisplayMemberPath="Label"
+                                              SelectedValuePath="Key" SelectedValue="{Binding SimVarKey, Mode=TwoWay}"
+                                              Visibility="{Binding ShowSimVarPicker, Converter={StaticResource BoolToVisibility}}"
+                                              ToolTip="A simvar recorded in this recording, with the units it was recorded in" />
+                                    <!-- Joystick axis: the device -->
+                                    <ComboBox Grid.Column="2" Margin="8,0,0,8"
+                                              ItemsSource="{Binding DeviceOptions}" DisplayMemberPath="Label"
+                                              SelectedValuePath="Key" SelectedValue="{Binding DeviceKey, Mode=TwoWay}"
+                                              Visibility="{Binding IsJoystickAxis, Converter={StaticResource BoolToVisibility}}"
+                                              ToolTip="Game controller the axis belongs to" />
+
+                                    <Button Grid.Column="3" Content="✕" Margin="6,0,0,8" Padding="0" VerticalAlignment="Top"
+                                            Command="{Binding RemoveCommand}" ToolTip="Remove variable" />
+
+                                    <!-- Row 2 starts under the source picker, so the details get the full width. -->
+                                    <!-- Row 2, typed-in simvar: units -->
+                                    <DockPanel Grid.Row="1" Grid.Column="1" Grid.ColumnSpan="2"
+                                               Visibility="{Binding ShowSimVarText, Converter={StaticResource BoolToVisibility}}">
+                                        <TextBlock DockPanel.Dock="Left" Text="Units" Style="{StaticResource Hint}" VerticalAlignment="Center" Margin="0,0,8,8" />
+                                        <TextBox Text="{Binding Units, UpdateSourceTrigger=PropertyChanged}" Width="200" HorizontalAlignment="Left"
+                                                 ToolTip="SimConnect units, e.g. degrees, feet, feet/minute" />
+                                    </DockPanel>
+
+                                    <!-- Row 2, joystick axis: axis (axes the device lacks are disabled), display scale and its
+                                         range; recorded as percent regardless, so the scale is display-only. -->
+                                    <WrapPanel Grid.Row="1" Grid.Column="1" Grid.ColumnSpan="2"
+                                               Visibility="{Binding IsJoystickAxis, Converter={StaticResource BoolToVisibility}}">
+                                        <TextBlock Text="Axis" Style="{StaticResource Hint}" VerticalAlignment="Center" Margin="0,0,8,8" />
+                                        <ComboBox Width="135" Margin="0,0,8,8"
+                                                  ItemsSource="{Binding AxisOptions}" DisplayMemberPath="Label"
+                                                  SelectedValuePath="Axis" SelectedValue="{Binding Axis, Mode=TwoWay}"
+                                                  ToolTip="Axis of the chosen device; axes it doesn't have are disabled">
+                                            <ComboBox.ItemContainerStyle>
+                                                <Style TargetType="ComboBoxItem">
+                                                    <Setter Property="IsEnabled" Value="{Binding IsAvailable}" />
+                                                </Style>
+                                            </ComboBox.ItemContainerStyle>
+                                        </ComboBox>
+                                        <ComboBox Width="95" Margin="0,0,8,8"
+                                                  ItemsSource="{x:Static vm:VariableEditorViewModel.ScaleOptions}"
+                                                  SelectedIndex="{Binding ScaleIndex, Mode=TwoWay}"
+                                                  ToolTip="Percent: -100..100. Degrees: -max..max deflection." />
+                                        <TextBlock Text="±100 %" Style="{StaticResource Hint}" VerticalAlignment="Center"
+                                                   Visibility="{Binding ShowPercentRange, Converter={StaticResource BoolToVisibility}}" />
+                                        <DockPanel Width="125" ToolTip="Max deflection in degrees (axis value = ±this)"
+                                                   Visibility="{Binding ShowMaxDeflection, Converter={StaticResource BoolToVisibility}}">
+                                            <TextBlock DockPanel.Dock="Left" Text="±" Foreground="#eaf4ff" VerticalAlignment="Center" Margin="0,0,4,8" />
+                                            <TextBlock DockPanel.Dock="Right" Text="° max" Foreground="#eaf4ff" VerticalAlignment="Center" Margin="4,0,0,8" />
+                                            <TextBox Text="{Binding MaxDeflectionText, UpdateSourceTrigger=PropertyChanged}" />
+                                        </DockPanel>
+                                    </WrapPanel>
+                                </Grid>
+                            </Border>
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
+                <TextBlock Style="{StaticResource Hint}" Text="{Binding VariablesHint}" />
+
+                <Grid Margin="0,4,0,0">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="110" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="16" />
+                        <ColumnDefinition Width="90" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+                    <TextBlock Grid.Row="0" Text="Formula" />
+                    <TextBox Grid.Row="0" Grid.Column="1" Grid.ColumnSpan="4" FontFamily="Consolas"
+                             Text="{Binding Formula, UpdateSourceTrigger=PropertyChanged}" />
+                    <TextBlock Grid.Row="1" Grid.Column="1" Grid.ColumnSpan="4" Style="{StaticResource Hint}"
+                               Text="Operators + - * / ^ ( ); functions sqrt abs sin cos tan log (natural) log10 log2; constants pi e; use '.' for decimals (e.g. 0.5). Used for display only; raw values are recorded." />
+
+                    <TextBlock Grid.Row="2" Text="Default min" />
+                    <TextBox Grid.Row="2" Grid.Column="1" Text="{Binding MinText, UpdateSourceTrigger=PropertyChanged}" />
+                    <TextBlock Grid.Row="2" Grid.Column="3" Text="Default max" />
+                    <TextBox Grid.Row="2" Grid.Column="4" Text="{Binding MaxText, UpdateSourceTrigger=PropertyChanged}" />
+
+                    <TextBlock Grid.Row="3" Text="Scroll scaling" />
+                    <ComboBox Grid.Row="3" Grid.Column="1" ItemsSource="{x:Static vm:PlotLineEditorViewModel.ScaleModeOptions}"
+                              SelectedIndex="{Binding ScaleModeIndex, Mode=TwoWay}" />
+                    <TextBlock Grid.Row="3" Grid.Column="3" Text="Decimals" />
+                    <TextBox Grid.Row="3" Grid.Column="4" Text="{Binding DecimalsText, UpdateSourceTrigger=PropertyChanged}" />
+
+                    <TextBlock Grid.Row="4" Text="Display unit" />
+                    <TextBox Grid.Row="4" Grid.Column="1" Text="{Binding Unit, UpdateSourceTrigger=PropertyChanged}"
+                             ToolTip="Suffix shown after values in the legend and labels, e.g. °, ft, fpm" />
+                </Grid>
+            </StackPanel>
+        </ScrollViewer>
+    </Grid>
+</UserControl>

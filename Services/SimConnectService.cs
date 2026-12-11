@@ -127,12 +127,15 @@ public sealed class SimConnectService : IDisposable
     // Failed attempts since the last successful connection (or start/disconnect). Only the first attempt of a
     // retry streak logs "initializing"/"failed", so a sim that isn't running doesn't spam app.log every 5s.
     private int _failedConnectAttempts;
+    private bool _quitReceived;
 
     public bool IsConnected { get; private set; }
 
-    public double HeightAboveGroundFeet { get; private set; }
+    /// <summary>Latest height AGL; NaN until the first sample of the current connection.</summary>
+    public double HeightAboveGroundFeet { get; private set; } = double.NaN;
 
-    public bool SimOnGround { get; private set; }
+    /// <summary>Latest SIM ON GROUND; null until the first sample of the current connection.</summary>
+    public bool? SimOnGround { get; private set; }
 
     /// <summary>Latest aircraft position/motion sample, or null before the first one after connecting.</summary>
     public PositionSample? LatestPosition { get; private set; }
@@ -215,6 +218,14 @@ public sealed class SimConnectService : IDisposable
             {
                 AppLogger.WriteLine($"SimConnect receive failed: {ex.Message}");
                 Disconnect();
+                return;
+            }
+
+            // Disconnected here rather than in the callback, which runs inside ReceiveMessage.
+            if (_quitReceived)
+            {
+                AppLogger.WriteLine("Simulator closed the SimConnect connection.");
+                Disconnect();
             }
         }
         else if (DateTime.UtcNow >= _nextRetryUtc)
@@ -233,6 +244,7 @@ public sealed class SimConnectService : IDisposable
             }
 
             _simConnect = new SimConnect("LandingRecorder", _ownerWindowHandle, 0x402, null, 0);
+            _simConnect.OnRecvQuit += (_, _) => _quitReceived = true;
             _simConnect.OnRecvSimobjectData += OnRecvSimobjectData;
             _simConnect.OnRecvException += OnRecvException;
             _simConnect.OnRecvAirportList += OnRecvAirportList;
@@ -508,6 +520,11 @@ public sealed class SimConnectService : IDisposable
         }
 
         _pendingAirports.Clear();
+        _quitReceived = false;
+        // Unknown until the next connection delivers data, so values from before a disconnect can't combine
+        // with the first ones after it into a fake touchdown or auto-start (e.g. after a sim restart).
+        HeightAboveGroundFeet = double.NaN;
+        SimOnGround = null;
         LatestPosition = null;
         _definitionNames.Clear();
         _sentPacketDescriptions.Clear();

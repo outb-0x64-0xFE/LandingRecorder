@@ -1,5 +1,6 @@
 using System.Collections.ObjectModel;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.IO;
 using System.Windows.Input;
 using System.Windows.Threading;
@@ -34,10 +35,11 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     private readonly RelayCommand _pauseVideoCommand;
 
     private AppSettings _settings = new();
-    private IReadOnlyList<JoystickAxis> _recordedJoystickAxes = [];
+    private IReadOnlyList<JoystickAxisRef> _recordedJoystickAxes = [];
     private bool _isRecording;
     private bool _autoCaptureEnabled = false;
-    private DateTime _startTime;
+    // Stopwatch (QPC) timestamp of data t=0: the same clock WGC stamps video frames with, see AlignToVideo.
+    private long _startTimestamp;
 
     private bool _touchdownVisible = true;
     private bool _runwayVisible = true;
@@ -59,6 +61,12 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     // Variables (name -> units) present in the displayed data: the loaded file's header, or what the
     // current/last live recording captured. Null when there's no data. Drives each PlotLine's availability.
     private IReadOnlyDictionary<string, string>? _dataVariables;
+
+    // Plot lines of the displayed recording (copied from the defaults at recording start, or stored in the loaded
+    // file); null means none of its own (no data, or a file from before plot lines were stored): the defaults apply.
+    private IReadOnlyList<PlotLineSettings>? _recordingPlotLines;
+    // File the displayed recording was loaded from or last saved to; where edits of its plot lines are written.
+    private string? _recordingFilePath;
 
     private double _previousHeightAboveGroundFeet = double.NaN;
     private bool? _previousSimOnGround;
@@ -109,7 +117,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         {
             if (SetProperty(ref _isRecording, value))
             {
-                OnPropertyChanged(nameof(RecordButtonLabel), nameof(StatusText), nameof(CanSave), nameof(CanLoad), nameof(CanOpenSettings));
+                OnPropertyChanged(nameof(RecordButtonLabel), nameof(StatusText), nameof(CanSave), nameof(CanLoad), nameof(CanOpenSettings), nameof(CanEditRecordingPlotLines));
             }
         }
     }
@@ -136,6 +144,12 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public bool CanLoad => !IsRecording;
 
     public bool CanOpenSettings => !IsRecording;
+
+    /// <summary>Whether the plot lines of the displayed recording can be edited (there is one, and it isn't being recorded).</summary>
+    public bool CanEditRecordingPlotLines => !IsRecording && _points.Count > 0;
+
+    /// <summary>The plot lines the displayed data is drawn with: its own, or the defaults from settings.json.</summary>
+    private IReadOnlyList<PlotLineSettings> ActivePlotLines => _recordingPlotLines ?? _settings.PlotLines;
 
     /// <summary>Folder the Load/Save dialogs open in: the configured recordings folder, if it exists.</summary>
     public string? RecordingsFolderForDialogs =>
@@ -231,14 +245,18 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     }
 
     /// <summary>
-    /// Builds an editable copy of the current settings for the Settings window. Re-enumerates joysticks
-    /// first (keeping the active one selected) so devices plugged in since startup show up.
+    /// Builds an editable copy of the current settings for the Settings window. Its game controller list
+    /// re-enumerates devices (keeping the used ones acquired), on opening and on Refresh, so devices plugged in
+    /// since startup show up.
     /// </summary>
-    public SettingsViewModel CreateSettingsEditor()
-    {
-        _joystickInput.RefreshDevices(_settings.JoystickName);
-        return new SettingsViewModel(_settings, [.. _joystickInput.DeviceNames], _joystickInput.GetAvailableAxes);
-    }
+    public SettingsViewModel CreateSettingsEditor() =>
+        new(_settings, new VariableCatalog(
+            () =>
+            {
+                _joystickInput.RefreshDevices(_settings.GetJoystickDevices());
+                return [.. _joystickInput.DeviceNames];
+            },
+            _joystickInput.GetAvailableAxes));
 
     /// <summary>Applies confirmed settings to the running app and persists them to settings.json.</summary>
     public void ApplyAndSaveSettings(AppSettings settings)
@@ -252,7 +270,51 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         _settingsService.Save(settings);
     }
 
-    public void SavePoints(string filePath) => CreateRecording().Save(filePath);
+    public void SavePoints(string filePath)
+    {
+        CreateRecording().Save(filePath);
+        _recordingFilePath = filePath;
+    }
+
+    /// <summary>
+    /// Editor for the displayed recording's plot lines. Its joystick pickers offer the devices/axes recorded in the
+    /// data, not the attached ones, since the recording may come from another PC.
+    /// </summary>
+    public RecordingPlotLinesViewModel CreateRecordingPlotLinesEditor() =>
+        new(
+            ActivePlotLines,
+            _settings.PlotLines,
+            _recordingPlotLines is null,
+            _dataVariables ?? new Dictionary<string, string>(),
+            _recordingFilePath is null ? null : Path.GetFileName(_recordingFilePath));
+
+    /// <summary>
+    /// Makes <paramref name="lines"/> the displayed recording's plot lines and writes them into its file, if it has
+    /// one; returns that file's path, or null when the recording isn't in a file yet (then it's saved with them).
+    /// </summary>
+    public string? ApplyRecordingPlotLines(IReadOnlyList<PlotLineSettings> lines)
+    {
+        if (!CanEditRecordingPlotLines)
+        {
+            throw new InvalidOperationException("There is no recording to edit.");
+        }
+
+        FlushDeferredSave();
+        _recordingPlotLines = lines;
+        RebuildPlotLines(ActivePlotLines);
+        if (_recordingFilePath is null)
+        {
+            return null;
+        }
+
+        CreateRecording().Save(_recordingFilePath);
+        AppLogger.WriteLine($"Recording plot lines saved: {_recordingFilePath}");
+        return _recordingFilePath;
+    }
+
+    /// <summary>Makes <paramref name="lines"/> the default plot lines in settings.json (keeping the other settings).</summary>
+    public void SaveDefaultPlotLines(IReadOnlyList<PlotLineSettings> lines) =>
+        ApplyAndSaveSettings(_settings with { PlotLines = lines });
 
     public void LoadPoints(string filePath)
     {
@@ -263,6 +325,9 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         _points.AddRange(recording.Points);
         _hasPositionData = _points.Any(point => point.Position is not null);
         _runwayTrack.Reset(recording.Runways ?? [], _points);
+        _recordingFilePath = filePath;
+        _recordingPlotLines = recording.PlotLines;
+        RebuildPlotLines(ActivePlotLines);
         if (_hasPositionData)
         {
             var tracked = _runwayTrack.Assignments.Where(end => end is not null).Distinct().Select(end => _runwayTrack.Ends[end!.Value].Name);
@@ -288,7 +353,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             SetIsVideoPlaying(false);
         }
 
-        OnPropertyChanged(nameof(CanSave));
+        OnPropertyChanged(nameof(CanSave), nameof(CanEditRecordingPlotLines));
         GraphInvalidated?.Invoke(this, EventArgs.Empty);
     }
 
@@ -335,8 +400,9 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         GraphInvalidated?.Invoke(this, EventArgs.Empty);
     }
 
+    // Always stores the plot lines it's displayed with, so even an older file gets them once it's saved again.
     private Recording CreateRecording() =>
-        new(_dataVariables ?? new Dictionary<string, string>(), [.. _points], _runwayTrack.Runways.Count > 0 ? [.. _runwayTrack.Runways] : null);
+        new(_dataVariables ?? new Dictionary<string, string>(), [.. _points], _runwayTrack.Runways.Count > 0 ? [.. _runwayTrack.Runways] : null, [.. ActivePlotLines]);
 
     private void SetDataVariables(IReadOnlyDictionary<string, string>? variables)
     {
@@ -388,17 +454,18 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
         if (refreshJoysticks)
         {
-            _joystickInput.RefreshDevices(settings.JoystickName);
+            _joystickInput.RefreshDevices(settings.GetJoystickDevices());
         }
         else
         {
-            _joystickInput.SelectDevice(settings.JoystickName);
+            _joystickInput.AcquireDevices(settings.GetJoystickDevices());
         }
 
         _videoCaptureService.SimProcessName = settings.SimProcessName;
         _simConnectService.SetRecordedVariables(settings.GetRecordedSimVars());
         _recordedJoystickAxes = settings.GetRecordedJoystickAxes();
-        RebuildPlotLines(settings.PlotLines);
+        // A displayed recording keeps its own plot lines; the defaults only apply when it has none.
+        RebuildPlotLines(ActivePlotLines);
 
         if (settings.VideoRecordingEnabled && _simConnectService.IsConnected)
         {
@@ -427,6 +494,11 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         _hasPositionData = false;
         SelectedPointIndex = null;
         _groundContactTimeUtc = null;
+        // The recording takes a copy of the default plot lines (stored in its file); later edits of the defaults
+        // don't change how it's displayed.
+        _recordingPlotLines = _settings.PlotLines;
+        _recordingFilePath = null;
+        RebuildPlotLines(ActivePlotLines);
         EnsureJoystickForRecording();
         SetDataVariables(GetLiveRecordingVariables());
         var recordingsFolder = EnsureRecordingsFolder();
@@ -436,8 +508,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         _recordingDataPath = _videoOutputPath is not null
             ? Path.ChangeExtension(_videoOutputPath, ".json")
             : VideoCaptureService.CreateOutputPath(recordingsFolder, ".json");
-        _startTime = DateTime.UtcNow;
-        OnPropertyChanged(nameof(CanSave));
+        _startTimestamp = Stopwatch.GetTimestamp();
+        OnPropertyChanged(nameof(CanSave), nameof(CanEditRecordingPlotLines));
         GraphInvalidated?.Invoke(this, EventArgs.Empty);
     }
 
@@ -447,6 +519,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         // Disarm the auto-stop timer; otherwise it stays expired and StopRecording() re-runs on every idle tick.
         _groundContactTimeUtc = null;
         StopVideoCapture();
+        OnPropertyChanged(nameof(CanSave), nameof(CanEditRecordingPlotLines));
+        GraphInvalidated?.Invoke(this, EventArgs.Empty);
 
         if (_recordingDataPath is not null && _points.Count > 0)
         {
@@ -604,20 +678,28 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         _runwayTrack.Clear();
         _hasPositionData = false;
         SelectedPointIndex = null;
+        _recordingPlotLines = null;
+        _recordingFilePath = null;
+        RebuildPlotLines(ActivePlotLines);
         SetDataVariables(null);
         SetVideoSource(null);
         SetIsVideoPlaying(false);
-        OnPropertyChanged(nameof(CanSave));
+        OnPropertyChanged(nameof(CanSave), nameof(CanEditRecordingPlotLines));
         GraphInvalidated?.Invoke(this, EventArgs.Empty);
     }
 
     private void Tick(object? sender, EventArgs e)
     {
         _simConnectService.Pump();
+        // NaN/null until the sim has delivered a sample on the current connection, so the first sample after a
+        // (re)connect can never look like a descent through the start height or a touchdown.
         var heightAboveGroundFeet = _simConnectService.HeightAboveGroundFeet;
         var simOnGround = _simConnectService.SimOnGround;
 
-        var isTouchdownSim = _previousSimOnGround == false && simOnGround;
+        var isTouchdownSim = _previousSimOnGround == false && simOnGround == true;
+        // Only redraw when the displayed data changed: a full redraw rebuilds every shape and re-evaluates
+        // every point, too expensive to repeat each 16ms tick while just viewing a recording next to the sim.
+        var dataChanged = false;
 
         if (AutoCaptureEnabled)
         {
@@ -627,6 +709,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                     && heightAboveGroundFeet <= _settings.AutoStartHeightFeet)
                 {
                     StartRecording();
+                    dataChanged = true;
                 }
             }
             else if (isTouchdownSim)
@@ -638,6 +721,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                 && DateTime.UtcNow - _groundContactTimeUtc.Value >= TimeSpan.FromSeconds(_settings.AutoStopDelayAfterTouchdownSeconds))
             {
                 StopRecording();
+                dataChanged = true;
             }
         }
 
@@ -646,7 +730,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
         if (IsRecording)
         {
-            var elapsedSeconds = (DateTime.UtcNow - _startTime).TotalSeconds;
+            var elapsedSeconds = Stopwatch.GetElapsedTime(_startTimestamp).TotalSeconds;
             var values = _simConnectService.GetRecordedValuesSnapshot();
             _joystickInput.ReadAxes(_recordedJoystickAxes, values);
 
@@ -662,13 +746,22 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             }
 
             LogRunwayTrackingChange();
+
+            // Only a live recording is capped; a loaded recording is shown as is.
+            if (_points.Count > MaxPoints)
+            {
+                _points.RemoveAt(1);
+                _runwayTrack.RemoveAt(1);
+            }
+
+            dataChanged = true;
         }
         else if (_deferredSavePath is not null)
         {
             // Runway data arriving after the stop still belongs to the recording being saved.
             if (_points.LastOrDefault(point => point.Position is not null)?.Position is { } lastPosition)
             {
-                AddNearbyRunways(lastPosition);
+                dataChanged |= AddNearbyRunways(lastPosition);
             }
 
             if (!_simConnectService.HasPendingRunwayRequests || DateTime.UtcNow >= _deferredSaveDeadlineUtc)
@@ -680,46 +773,41 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         _previousHeightAboveGroundFeet = heightAboveGroundFeet;
         _previousSimOnGround = simOnGround;
 
-        if (_points.Count > MaxPoints)
+        if (dataChanged)
         {
-            _points.RemoveAt(1);
-            _runwayTrack.RemoveAt(1);
+            OnPropertyChanged(nameof(CanSave), nameof(CanEditRecordingPlotLines));
+            GraphInvalidated?.Invoke(this, EventArgs.Empty);
         }
-
-        OnPropertyChanged(nameof(CanSave));
-        GraphInvalidated?.Invoke(this, EventArgs.Empty);
     }
 
     /// <summary>
-    /// Re-checks the configured joystick right before a recording starts: re-enumerating picks the device
-    /// back up if it was re-plugged since startup, and if it isn't attached nothing is selected, so no joystick
-    /// axes are recorded for the whole recording instead of stale/zero values from a lost device.
+    /// Re-checks the used game controllers right before a recording starts: re-enumerating picks a device back
+    /// up if it was re-plugged since startup, and one that isn't attached isn't acquired, so its axes aren't
+    /// recorded for the whole recording instead of stale/zero values from a lost device.
     /// </summary>
     private void EnsureJoystickForRecording()
     {
-        if (_settings.JoystickName is null)
+        var devices = _settings.GetJoystickDevices();
+        if (devices.Count == 0)
         {
             return;
         }
 
-        _joystickInput.RefreshDevices(_settings.JoystickName);
-        if (_joystickInput.SelectedDeviceName is null)
+        _joystickInput.RefreshDevices(devices);
+        foreach (var device in devices.Where(device => !_joystickInput.IsAcquired(device)))
         {
-            AppLogger.WriteLine($"Joystick '{_settings.JoystickName}' not present at recording start; joystick axes will not be recorded.");
+            AppLogger.WriteLine($"Game controller '{device}' not present at recording start; its axes will not be recorded.");
         }
     }
 
-    /// <summary>Header for a live recording: the configured simvars, plus the used joystick axes if a joystick is present.</summary>
+    /// <summary>Header for a live recording: the configured simvars, plus the used axes of the devices that are present.</summary>
     private Dictionary<string, string> GetLiveRecordingVariables()
     {
         var variables = _settings.GetRecordedSimVars()
             .ToDictionary(variable => variable.RecordKey, variable => variable.Units ?? "", StringComparer.OrdinalIgnoreCase);
-        if (_joystickInput.SelectedDeviceName is not null)
+        foreach (var axis in _recordedJoystickAxes.Where(axis => _joystickInput.IsAcquired(axis.Device)))
         {
-            foreach (var axis in _recordedJoystickAxes)
-            {
-                variables[PlotVariable.JoystickRecordKey(axis)] = PlotVariable.JoystickUnits;
-            }
+            variables[axis.RecordKey] = PlotVariable.JoystickUnits;
         }
 
         return variables;
@@ -730,6 +818,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         try
         {
             CreateRecording().Save(filePath);
+            _recordingFilePath = filePath;
             AppLogger.WriteLine($"Recording data saved: {filePath}");
         }
         catch (Exception ex)
@@ -784,12 +873,42 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             return;
         }
 
-        _videoCaptureService.Stop();
+        var firstFrameTimestamp = _videoCaptureService.Stop();
+        if (firstFrameTimestamp is long firstFrame)
+        {
+            AlignToVideo(firstFrame);
+        }
+
         if (_videoOutputPath is not null)
         {
             OpenVideo(_videoOutputPath);
             _videoOutputPath = null;
         }
+    }
+
+    /// <summary>
+    /// Shifts the recorded times so t=0 is the video's first frame (the video's own t=0) rather than the moment
+    /// recording started, which comes earlier by however long the first captured frame took to arrive. Points
+    /// from before the first frame have no video and are dropped.
+    /// </summary>
+    /// <param name="firstFrameTimestamp">The first frame's capture time on the Stopwatch (QPC) clock.</param>
+    private void AlignToVideo(long firstFrameTimestamp)
+    {
+        var offsetSeconds = (double)(firstFrameTimestamp - _startTimestamp) / Stopwatch.Frequency;
+        if (_points.Count == 0 || offsetSeconds == 0)
+        {
+            return;
+        }
+
+        var aligned = _points
+            .Select(point => point with { TimeSeconds = point.TimeSeconds - offsetSeconds })
+            .Where(point => point.TimeSeconds >= 0)
+            .ToList();
+        _points.Clear();
+        _points.AddRange(aligned);
+        _runwayTrack.Reset([.. _runwayTrack.Runways], _points);
+        SelectedPointIndex = null;
+        AppLogger.WriteLine($"Recording data aligned to the video: shifted by {-offsetSeconds * 1000:0} ms.");
     }
 
     private void OpenVideo(string videoPath)

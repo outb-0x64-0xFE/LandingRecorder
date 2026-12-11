@@ -17,6 +17,9 @@ public sealed class PlotLineViewModel : ObservableObject
     private readonly Formula? _formula;
     private readonly double[] _args;
     private readonly double[] _displayFactors;
+    // Per variable: its record key, and the pre-multi-device key looked up when the data lacks it (null for simvars).
+    private readonly string[] _recordKeys;
+    private readonly string?[] _legacyRecordKeys;
     private double _min;
     private double _max;
     private bool _isVisible = true;
@@ -30,6 +33,8 @@ public sealed class PlotLineViewModel : ObservableObject
         _max = settings.Max;
         _args = new double[settings.Variables.Count];
         _displayFactors = settings.Variables.Select(variable => variable.DisplayFactor).ToArray();
+        _recordKeys = settings.Variables.Select(variable => variable.RecordKey).ToArray();
+        _legacyRecordKeys = settings.Variables.Select(variable => variable.LegacyRecordKey).ToArray();
 
         // Settings validation normally guarantees this compiles; a hand-edited settings.json might not.
         if (Formula.TryCompile(settings.Formula, settings.Variables.Count, out var formula, out var error))
@@ -94,10 +99,10 @@ public sealed class PlotLineViewModel : ObservableObject
             return null;
         }
 
-        var variables = Settings.Variables;
-        for (var i = 0; i < variables.Count; i++)
+        for (var i = 0; i < _recordKeys.Length; i++)
         {
-            if (!point.Values.TryGetValue(variables[i].RecordKey, out var recorded))
+            if (!point.Values.TryGetValue(_recordKeys[i], out var recorded)
+                && (_legacyRecordKeys[i] is not { } legacyKey || !point.Values.TryGetValue(legacyKey, out recorded)))
             {
                 return null;
             }
@@ -191,7 +196,9 @@ public sealed class PlotLineViewModel : ObservableObject
 
         foreach (var variable in Settings.Variables)
         {
-            if (!recordedVariables.TryGetValue(variable.RecordKey, out var recordedUnits))
+            // A recording from before multiple devices has e.g. "JoyY" (one, unnamed device) instead of "JoyY@<device>".
+            if (!recordedVariables.TryGetValue(variable.RecordKey, out var recordedUnits)
+                && (variable.LegacyRecordKey is not { } legacyKey || !recordedVariables.TryGetValue(legacyKey, out recordedUnits)))
             {
                 SetAvailability(false, $"'{variable.DisplayName}' is not in the recording");
                 return;

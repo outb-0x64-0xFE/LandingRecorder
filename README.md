@@ -28,6 +28,7 @@ After the flight, the data is drawn as a graph on top of the video. Drag across 
   - [Save, Load and Clean](#save-load-and-clean)
   - [Settings](#settings)
   - [Plot lines and formulas](#plot-lines-and-formulas)
+  - [A recording's own plot lines](#a-recordings-own-plot-lines)
   - [Files next to the executable](#files-next-to-the-executable)
 - [Known limitations](#known-limitations)
 - [Project layout](#project-layout)
@@ -41,7 +42,7 @@ After the flight, the data is drawn as a graph on top of the video. Drag across 
 - Windows 10 (version 2004 or newer) or Windows 11, 64-bit. Video capture uses `Windows.Graphics.Capture`, and audio capture uses per-process WASAPI loopback.
 - [.NET 8 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/8.0) (x64).
 - Microsoft Flight Simulator 2024, running on the same PC. MSFS 2020 uses the same SimConnect protocol and should also work, but it hasn't been tested.
-- Optional: a DirectInput joystick, if you want to record your stick inputs.
+- Optional: one or more DirectInput game controllers (stick, throttle, pedals…), if you want to record your inputs.
 
 ### To build
 
@@ -108,6 +109,7 @@ Neither the tests nor the capture test harness need the MSFS SDK.
 | **Clean** | Clears the current data and video from the screen. Files on disk are not touched. |
 | **Save** | Saves the data on screen to a JSON file of your choice. |
 | **Load** | Opens a previously recorded JSON file, and its video if one is next to it. |
+| **Plot lines** | Edits the plot lines stored in the recording on screen. See [A recording's own plot lines](#a-recordings-own-plot-lines). Disabled while recording or when there is no data. |
 | **Settings** | Opens the [Settings](#settings) dialog. Disabled while recording. |
 | Graph area | Video of the landing with the plot lines drawn on top. The time axis runs along the bottom. |
 | **Data & Scale** panel | The legend: line visibility and Y scales. |
@@ -146,7 +148,9 @@ When a recording stops, its files are saved automatically to the **Save recordin
 
 If video recording is turned off in Settings, or the simulator window can't be found, only the `.json` file is written. Nothing is saved if no data points were recorded.
 
-The JSON file stores **raw values exactly as received** (`{"Variables": {name: units}, "Points": [{"TimeSeconds", "Values": {...}, "TouchdownSim"?, "Position"?}], "Runways"?}`). Formulas are applied only when the data is displayed. This means you can change a line's formula, scale or color later and every old recording redraws with the new settings.
+The JSON file stores **raw values exactly as received** (`{"Variables": {name: units}, "Points": [{"TimeSeconds", "Values": {...}, "TouchdownSim"?, "Position"?}], "Runways"?, "PlotLines"?}`). Formulas are applied only when the data is displayed.
+
+The file also stores its own **plot lines** (`PlotLines`): a copy of the default plot lines from Settings, taken when the recording started. A recording therefore displays the same on any PC, whatever that PC's settings and game controllers are. Later changes to the defaults in Settings don't affect existing recordings. To change how one recording is displayed, use [**Plot lines**](#a-recordings-own-plot-lines). Files from before plot lines were stored are displayed with the current defaults.
 
 With **Record runway situation** on (the default), each point also has a `Position` (latitude/longitude, true heading, ground velocity north/east, wind, height above ground, on-ground flag), and the file lists the geometry of the runways near the flight under `Runways`. These are recorded no matter which plot lines are configured, and are used by the [runway view](#runway-view).
 
@@ -221,15 +225,17 @@ Changes to ranges only affect the current view. They reset to the configured def
 - **Save** writes the data on screen to a new `.json` file. Recordings are saved automatically when they stop, so you only need this to make a copy. The video file is not copied.
 - **Clean** empties the graph and closes the video.
 
-Save, Load and Settings are disabled while a recording is in progress.
+Save, Load, Plot lines and Settings are disabled while a recording is in progress.
 
 ### Settings
 
 Changes in the Settings dialog apply only when you press **OK**, and are saved to `settings.json`. **Cancel** discards them. **OK** is disabled, and an error is shown in red, while any field is invalid: for example, a formula that doesn't parse, or the same simvar used with two different units.
 
-**Joystick**
+**Game controllers**
 
-- **Device**: the DirectInput joystick whose axes can be recorded. Choose **None** to not record joystick input. A saved device that is currently unplugged is shown as "(not connected)" and stays selected. At the start of every recording, the app checks again whether the device is present, so you can plug it back in at any time.
+- Lists every attached DirectInput game controller (stick, yoke, throttle, pedals, gamepad…) with the axes the app detected on it, e.g. `T.16000M: X, Y, Z rotation, Slider 1`. Click **Refresh** after plugging a device in while the dialog is open. Two identical devices are told apart as `Name` and `Name (2)`.
+- Which devices are recorded is not chosen here. Each joystick-axis variable of a plot line names its own device (see [Plot lines and formulas](#plot-lines-and-formulas)), and every device that some plot line uses is recorded, so you can record a stick, a throttle and pedals at the same time.
+- At the start of every recording, the app checks again which of these devices are present, so you can plug one back in at any time. The axes of a device that is missing aren't recorded, and the lines using them aren't drawn for that recording.
 
 **Video**
 
@@ -252,17 +258,17 @@ Changes in the Settings dialog apply only when you press **OK**, and are saved t
 
 The marking, touchdown zone and margin settings only change how the view is drawn, so they apply to old recordings too.
 
-**Plot lines**: see the next section.
+**Plot lines**: the *default* plot lines. They decide what new recordings record, and are copied into each new recording. See the next section.
 
 ### Plot lines and formulas
 
 ![Settings: a plot line using a joystick axis](docs/screenshots/settings-joystick-line.png)
 
-Everything drawn on the graph, and everything recorded apart from the touchdown flag, is defined by the **plot lines**. The default set is:
+Everything drawn on the graph, and everything recorded apart from the touchdown flag, is defined by the **plot lines**. The plot lines in Settings are the defaults: what a new recording records and is first displayed with. Each recording then keeps its own copy (see [A recording's own plot lines](#a-recordings-own-plot-lines)). The default set is:
 
 | Line | Source | Formula | Notes |
 |---|---|---|---|
-| Joystick Y (`JoyY`) | Joystick Y axis, shown in degrees (±25° max) | `-x1` | Pushing forward is positive. |
+| Joystick Y (`JoyY`) | Joystick Y axis, shown in degrees (±25° max) | `-x1` | Pushing forward is positive. Choose its device in Settings first; until then it isn't recorded. |
 | Pitch attitude (`Pitch`) | `PLANE PITCH DEGREES`, degrees | `-x1` | SimConnect reports nose-down as positive, so the value is negated: nose-up is positive. |
 | Elevator deflection (`Elev`) | `ELEVATOR DEFLECTION`, degrees | `-x1` | Same sign convention as pitch. |
 | Height AGL (`AGL`) | `PLANE ALT ABOVE GROUND`, feet | `x1` | |
@@ -279,7 +285,7 @@ Use the list on the left to **Add**, **Remove** and reorder (▲ ▼) lines. The
 
 - **Variables**: the inputs to the formula, named `x1`, `x2`, … in list order. Each variable has a **Source**:
   - **SimVar**: a SimConnect simulation variable name (e.g. `PLANE PITCH DEGREES`, `GENERAL ENG THROTTLE LEVER POSITION:1`) and its **units** (e.g. `degrees`, `feet`, `feet/minute`, `percent`). See the MSFS SDK documentation for the list of simvars. If you enter a simvar name the simulator doesn't recognize, only that variable is lost (the error is written to `app.log`).
-  - **Joystick axis**: X, Y, Z, X/Y/Z rotation, Slider 1 or Slider 2. Axes that the selected joystick doesn't have are listed as "(not on device)" and can't be selected. Axes are always *recorded* as percent of full deflection (−100…100). The display scale can be **Percent**, or **Degrees** with a maximum deflection you set (e.g. ±25°). Because the scale only affects display, changing it also changes how old recordings are shown.
+  - **Joystick axis**: first the **device** (any attached game controller, or **(none)** to not record it). A saved device that is currently unplugged is shown as "(not connected)" and stays selected. Then the **axis**: X, Y, Z, X/Y/Z rotation, Slider 1 or Slider 2. Axes that the chosen device doesn't have are listed as "(not on device)" and can't be selected. Axes are always *recorded* as percent of full deflection (−100…100). The display scale can be **Percent**, or **Degrees** with a maximum deflection you set (e.g. ±25°). Because the scale only affects display, changing it also changes how old recordings are shown.
 
   ![Settings: a plot line using a simvar](docs/screenshots/settings-simvar-line.png)
 
@@ -297,6 +303,16 @@ Use the list on the left to **Add**, **Remove** and reorder (▲ ▼) lines. The
 Each simvar is requested from the simulator only once, even if several lines use it. All lines therefore have to use the same units for a given simvar.
 
 When you load a recording, each line is matched against the recorded variables and their units. Lines whose data isn't in the file are dimmed in the legend rather than drawn incorrectly.
+
+### A recording's own plot lines
+
+**Plot lines** in the main window edits the plot lines stored in the recording on screen. The window has the same editor as Settings, with these differences:
+
+- **Variables can only be picked from what the recording contains.** The list on the left shows the recorded simvars with their units, and each recorded game controller with its recorded axes. A simvar variable is picked from the recorded simvars, instead of typing a name and units. A joystick variable offers only the recorded devices, and only the axes recorded for the chosen device; other axes are marked "(not recorded)". Axes from older recordings that didn't store the device are under **Joystick (device not recorded)**. You can still add variables and lines, from those lists.
+- **Everything else can be changed freely**: formulas, names, colors, ranges, scroll scaling, decimals, units, and each axis's Percent/Degrees scale.
+- A variable stored in the recording's lines that isn't in the data (for example, a device that was unplugged during the recording) is shown as "(not in recording)". Its line isn't drawn until you pick something that was recorded.
+- **Use default plot lines** replaces the lines with the defaults from Settings. **Save as default plot lines** makes these lines the defaults in Settings, for future recordings.
+- **OK** applies the lines and writes them into the recording's `.json` file. Settings are not changed. If the recording isn't in a file yet, use **Save** to store it with its lines.
 
 ### Files next to the executable
 

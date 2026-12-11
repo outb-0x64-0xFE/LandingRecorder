@@ -23,7 +23,7 @@ public enum VariableSource
     /// <summary>A SimConnect simulation variable, requested by name in the given units.</summary>
     SimVar,
 
-    /// <summary>An axis of the joystick selected in settings, scaled to ±max deflection degrees.</summary>
+    /// <summary>An axis of a game controller (<see cref="PlotVariable.Device"/>), shown as percent or degrees.</summary>
     JoystickAxis,
 }
 
@@ -52,10 +52,16 @@ public enum JoystickAxis
     Slider2,
 }
 
+/// <summary>One axis of one game controller, as read and recorded: the device's product name plus the axis.</summary>
+public readonly record struct JoystickAxisRef(string Device, JoystickAxis Axis)
+{
+    public string RecordKey => PlotVariable.JoystickRecordKey(Axis, Device);
+}
+
 /// <summary>
 /// One input of a plot line (x1..xN in its formula): either a SimConnect simvar (<see cref="Name"/> +
-/// <see cref="Units"/>) or a joystick axis (<see cref="Axis"/>, shown as percent or as degrees with its own
-/// max deflection). Only the fields of the active source are set/serialized.
+/// <see cref="Units"/>) or an axis of a game controller (<see cref="Device"/> + <see cref="Axis"/>, shown as
+/// percent or as degrees with its own max deflection). Only the fields of the active source are set/serialized.
 /// </summary>
 public sealed record PlotVariable
 {
@@ -68,6 +74,13 @@ public sealed record PlotVariable
     /// <summary>SimConnect units the simvar is requested and recorded in (SimVar source only).</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? Units { get; init; }
+
+    /// <summary>
+    /// Product name of the game controller the axis belongs to (JoystickAxis source only); null means none is
+    /// chosen, so nothing is recorded for it.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Device { get; init; }
 
     /// <summary>Joystick axis (JoystickAxis source only).</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -84,13 +97,27 @@ public sealed record PlotVariable
     [JsonIgnore]
     public bool IsJoystickAxis => Source == VariableSource.JoystickAxis;
 
-    /// <summary>Key of this variable's value in recorded points: the simvar name, or e.g. "JoyY" for an axis.</summary>
+    /// <summary>
+    /// Key of this variable's value in recorded points: the simvar name, or e.g. "JoyY@T.16000M" for an axis
+    /// (see <see cref="JoystickRecordKey"/>).
+    /// </summary>
     [JsonIgnore]
-    public string RecordKey => IsJoystickAxis ? JoystickRecordKey(Axis ?? JoystickAxis.Y) : Name ?? "";
+    public string RecordKey => IsJoystickAxis ? JoystickRecordKey(Axis ?? JoystickAxis.Y, Device) : Name ?? "";
 
-    /// <summary>Human-readable name for messages, e.g. "PLANE PITCH DEGREES" or "joystick Y".</summary>
+    /// <summary>
+    /// For an axis, the key recordings made before multiple devices were supported used (e.g. "JoyY"), looked up
+    /// when <see cref="RecordKey"/> isn't in the data; null for a simvar.
+    /// </summary>
     [JsonIgnore]
-    public string DisplayName => IsJoystickAxis ? $"joystick {AxisDisplayName(Axis ?? JoystickAxis.Y)}" : Name ?? "";
+    public string? LegacyRecordKey => IsJoystickAxis ? JoystickRecordKey(Axis ?? JoystickAxis.Y) : null;
+
+    /// <summary>The device axis this variable reads, or null for a simvar or an axis without a device.</summary>
+    [JsonIgnore]
+    public JoystickAxisRef? AxisRef => IsJoystickAxis && Device is not null ? new JoystickAxisRef(Device, Axis ?? JoystickAxis.Y) : null;
+
+    /// <summary>Human-readable name for messages, e.g. "PLANE PITCH DEGREES" or "T.16000M Y".</summary>
+    [JsonIgnore]
+    public string DisplayName => IsJoystickAxis ? $"{Device ?? "joystick"} {AxisDisplayName(Axis ?? JoystickAxis.Y)}" : Name ?? "";
 
     /// <summary>
     /// Units of joystick axes in recordings: always percent of full deflection (-100..100), independent of
@@ -111,15 +138,46 @@ public sealed record PlotVariable
 
     public static PlotVariable SimVar(string name, string units) => new() { Source = VariableSource.SimVar, Name = name, Units = units };
 
-    public static PlotVariable Joystick(JoystickAxis axis, AxisScale scale = AxisScale.Percent, double? maxDeflectionDeg = null) => new()
+    public static PlotVariable Joystick(JoystickAxis axis, AxisScale scale = AxisScale.Percent, double? maxDeflectionDeg = null, string? device = null) => new()
     {
         Source = VariableSource.JoystickAxis,
+        Device = device,
         Axis = axis,
         Scale = scale,
         MaxDeflectionDeg = scale == AxisScale.Degrees ? maxDeflectionDeg ?? DefaultMaxDeflectionDeg : null,
     };
 
-    public static string JoystickRecordKey(JoystickAxis axis) => axis switch
+    /// <summary>
+    /// Record key of an axis: "JoyY" etc. alone (the format of recordings from before multiple devices, kept so
+    /// they still load), or with the device appended as "JoyY@T.16000M" so axes of different devices don't clash.
+    /// </summary>
+    public static string JoystickRecordKey(JoystickAxis axis, string? device = null) =>
+        device is null ? AxisRecordKey(axis) : $"{AxisRecordKey(axis)}@{device}";
+
+    /// <summary>
+    /// Inverse of <see cref="JoystickRecordKey"/>: true for an axis key, with its device (null for a legacy key
+    /// without one, e.g. "JoyY"); false for anything else, e.g. a simvar name.
+    /// </summary>
+    public static bool TryParseJoystickRecordKey(string key, out JoystickAxis axis, out string? device)
+    {
+        var at = key.IndexOf('@');
+        var axisKey = at < 0 ? key : key[..at];
+        device = at < 0 ? null : key[(at + 1)..];
+        foreach (var candidate in Enum.GetValues<JoystickAxis>())
+        {
+            if (string.Equals(AxisRecordKey(candidate), axisKey, StringComparison.OrdinalIgnoreCase) && device is not "")
+            {
+                axis = candidate;
+                return true;
+            }
+        }
+
+        axis = default;
+        device = null;
+        return false;
+    }
+
+    private static string AxisRecordKey(JoystickAxis axis) => axis switch
     {
         JoystickAxis.X => "JoyX",
         JoystickAxis.Y => "JoyY",

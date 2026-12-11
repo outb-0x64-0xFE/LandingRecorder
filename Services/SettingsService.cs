@@ -22,7 +22,7 @@ public sealed class SettingsService
         try
         {
             var json = File.ReadAllText(FilePath);
-            return JsonSerializer.Deserialize<AppSettings>(json, JsonOptions) ?? new AppSettings();
+            return (JsonSerializer.Deserialize<AppSettings>(json, JsonOptions) ?? new AppSettings()).MigrateLegacyJoystick();
         }
         catch (Exception ex)
         {

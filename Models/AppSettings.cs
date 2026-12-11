@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace LandingRecorder.Models;
 
 /// <summary>
@@ -7,9 +9,10 @@ namespace LandingRecorder.Models;
 public sealed record AppSettings
 {
     /// <summary>
-    /// Product name of the selected DirectInput device; null means None (joystick input isn't recorded).
-    /// A saved device that isn't attached also behaves as None until it's plugged back in.
+    /// Legacy: the single joystick of settings files from before each joystick variable named its own
+    /// <see cref="PlotVariable.Device"/>. Only read, then moved onto the variables by <see cref="MigrateLegacyJoystick"/>.
     /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? JoystickName { get; init; }
 
     public bool VideoRecordingEnabled { get; init; } = true;
@@ -120,11 +123,38 @@ public sealed record AppSettings
         return result;
     }
 
-    /// <summary>Unique joystick axes referenced by any plot line; only these are read and recorded.</summary>
-    public IReadOnlyList<JoystickAxis> GetRecordedJoystickAxes() =>
+    /// <summary>Unique device axes referenced by any plot line; only these are read and recorded.</summary>
+    public IReadOnlyList<JoystickAxisRef> GetRecordedJoystickAxes() =>
         PlotLines.SelectMany(line => line.Variables)
-            .Where(variable => variable.IsJoystickAxis && variable.Axis is not null)
-            .Select(variable => variable.Axis!.Value)
+            .Select(variable => variable.AxisRef)
+            .OfType<JoystickAxisRef>()
             .Distinct()
             .ToList();
+
+    /// <summary>Unique game controllers referenced by any plot line; these are the ones acquired for recording.</summary>
+    public IReadOnlyList<string> GetJoystickDevices() =>
+        GetRecordedJoystickAxes().Select(axis => axis.Device).Distinct().ToList();
+
+    /// <summary>
+    /// Moves a legacy <see cref="JoystickName"/> onto every joystick variable that has no device of its own, so
+    /// an old settings.json keeps recording the same device. Returns this instance when there's nothing to do.
+    /// </summary>
+    public AppSettings MigrateLegacyJoystick()
+    {
+        if (JoystickName is null)
+        {
+            return this;
+        }
+
+        return this with
+        {
+            JoystickName = null,
+            PlotLines = PlotLines.Select(line => line with
+            {
+                Variables = line.Variables
+                    .Select(variable => variable.IsJoystickAxis && variable.Device is null ? variable with { Device = JoystickName } : variable)
+                    .ToList(),
+            }).ToList(),
+        };
+    }
 }

@@ -75,6 +75,12 @@ public sealed class WindowVideoRecorder : IDisposable
 
     public int Height { get; private set; }
 
+    /// <summary>
+    /// Capture time of the last recording's first frame (the video's t=0) as a <see cref="Stopwatch"/> timestamp,
+    /// so callers can line other data up with the video; null if no frame was captured. Set by <see cref="Stop"/>.
+    /// </summary>
+    public long? FirstFrameTimestamp { get; private set; }
+
     public void Start(string outputPath, double framesPerSecond = 60)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
@@ -122,6 +128,7 @@ public sealed class WindowVideoRecorder : IDisposable
 
     private void ResetPerRecordingState()
     {
+        FirstFrameTimestamp = null;
         _hasFirstFrame = false;
         Interlocked.Exchange(ref _firstFrameTimestampTicks, 0);
         _lastWrittenFrameTimestampTicks = 0;
@@ -300,40 +307,75 @@ public sealed class WindowVideoRecorder : IDisposable
         // Audio and video capture start independently, so whichever one's first sample
         // arrives first doesn't yet know the recording's zero-point (set from the first
         // video frame). Audio chunks that arrive before that point are held here and
-        // flushed once _hasFirstFrame goes true, rather than dropped or mistimed.
-        var pending = new List<AudioChunk>();
+        // flushed once _hasFirstFrame goes true; WriteAudioChunk then drops/trims whatever lies before it.
+        // Bounded, so a window that never delivers a frame (e.g. minimized) can't grow it forever.
+        const int MaxPendingChunks = 1000;
+        var pending = new Queue<AudioChunk>();
 
         await foreach (var chunk in reader.ReadAllAsync())
         {
             if (!_hasFirstFrame)
             {
-                pending.Add(chunk);
+                if (pending.Count >= MaxPendingChunks)
+                {
+                    pending.Dequeue();
+                }
+                pending.Enqueue(chunk);
                 continue;
             }
 
-            if (pending.Count > 0)
+            while (pending.TryDequeue(out var queued))
             {
-                foreach (var queued in pending)
-                {
-                    WriteAudioChunk(queued);
-                }
-                pending.Clear();
+                WriteAudioChunk(queued);
             }
 
             WriteAudioChunk(chunk);
         }
     }
 
-    private void WriteAudioChunk(AudioChunk chunk)
+    /// <summary>
+    /// Cuts the part of <paramref name="chunk"/> that was captured before the video's first frame; null if all of it
+    /// was. Stamping that audio at t=0 instead would overlap the following chunks, and since the AAC encoder lays
+    /// samples out back to back, it would shift the whole audio track late by that pre-roll.
+    /// </summary>
+    private AudioChunk? TrimToVideoStart(AudioChunk chunk, long firstFrameTicks)
+    {
+        var start = (long)chunk.QpcPosition100ns;
+        if (start >= firstFrameTicks)
+        {
+            return chunk;
+        }
+
+        var sampleRate = _audioCapture!.SampleRate;
+        var skipFrames = (int)Math.Ceiling((firstFrameTicks - start) * (double)sampleRate / TimeSpan.TicksPerSecond);
+        if (skipFrames >= chunk.FrameCount)
+        {
+            return null;
+        }
+
+        var bytesPerFrame = chunk.Pcm16.Length / chunk.FrameCount;
+        return new AudioChunk(
+            chunk.Pcm16[(skipFrames * bytesPerFrame)..],
+            chunk.FrameCount - skipFrames,
+            (ulong)(start + skipFrames * TimeSpan.TicksPerSecond / sampleRate));
+    }
+
+    private void WriteAudioChunk(AudioChunk original)
     {
         try
         {
-            if (_sinkWriter is null)
+            if (_sinkWriter is null || original.FrameCount <= 0)
             {
                 return;
             }
 
-            var sampleTime100ns = Math.Max(0, (long)chunk.QpcPosition100ns - Interlocked.Read(ref _firstFrameTimestampTicks));
+            var firstFrameTicks = Interlocked.Read(ref _firstFrameTimestampTicks);
+            if (TrimToVideoStart(original, firstFrameTicks) is not { } chunk)
+            {
+                return;
+            }
+
+            var sampleTime100ns = Math.Max(0, (long)chunk.QpcPosition100ns - firstFrameTicks);
             var duration100ns = (long)chunk.FrameCount * 10_000_000 / _audioCapture!.SampleRate;
 
             using var mediaBuffer = MediaFactory.CreateMemoryBuffer(chunk.Pcm16.Length);
@@ -598,6 +640,12 @@ public sealed class WindowVideoRecorder : IDisposable
         _d3dDevice?.Dispose();
         _d3dDevice = null;
 
+        // SystemRelativeTime is the QPC clock in 100ns units; Stopwatch uses QPC in its own frequency.
+        FirstFrameTimestamp = _hasFirstFrame
+            ? Stopwatch.Frequency == TimeSpan.TicksPerSecond
+                ? _firstFrameTimestampTicks
+                : (long)(_firstFrameTimestampTicks / (double)TimeSpan.TicksPerSecond * Stopwatch.Frequency)
+            : null;
         _hasFirstFrame = false;
         Interlocked.Exchange(ref _firstFrameTimestampTicks, 0);
         _lastWrittenFrameTimestampTicks = 0;
@@ -673,6 +721,8 @@ public sealed class WindowVideoRecorder : IDisposable
         }
         finally
         {
+            // FromAbi takes its own reference; release the one CreateDirect3D11DeviceFromDXGIDevice returned.
+            Marshal.Release(graphicsDevice);
         }
     }
 

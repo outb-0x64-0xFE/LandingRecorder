@@ -148,15 +148,17 @@ public sealed class VideoCaptureService : IDisposable
         }
     }
 
-    public void Stop()
+    /// <summary>Stops recording; returns the video's first frame time (<see cref="WindowVideoRecorder.FirstFrameTimestamp"/>).</summary>
+    public long? Stop()
     {
         if (_videoRecorder is null || !_videoRecorder.IsRecording)
         {
-            return;
+            return null;
         }
 
         _videoRecorder.Stop();
         AppLogger.WriteLine("Video recording stopped.");
+        return _videoRecorder.FirstFrameTimestamp;
     }
 
     public void Dispose()

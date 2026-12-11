@@ -43,6 +43,8 @@
             <Button Content="Clean" Width="70" Height="28" Margin="0,0,8,0" Command="{Binding ResetCommand}" />
             <Button x:Name="SaveButton" Content="Save" Width="70" Height="28" Margin="0,0,8,0" Click="SaveButton_Click" IsEnabled="{Binding CanSave}" />
             <Button x:Name="LoadButton" Content="Load" Width="70" Height="28" Margin="0,0,16,0" Click="LoadButton_Click" IsEnabled="{Binding CanLoad}" />
+            <Button x:Name="RecordingPlotLinesButton" Content="Plot lines" Width="80" Height="28" Margin="0,0,8,0" Click="RecordingPlotLinesButton_Click"
+                    IsEnabled="{Binding CanEditRecordingPlotLines}" ToolTip="Edit the plot lines stored in this recording" />
             <Button x:Name="SettingsButton" Content="Settings" Width="80" Height="28" Click="SettingsButton_Click" IsEnabled="{Binding CanOpenSettings}" />
         </StackPanel>
 

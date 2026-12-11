@@ -1,0 +1,73 @@
+<Window x:Class="LandingRecorder.RecordingPlotLinesWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:local="clr-namespace:LandingRecorder"
+        Title="{Binding Title}" Width="1040" Height="660" MinWidth="900" MinHeight="560"
+        WindowStartupLocation="CenterOwner" ShowInTaskbar="False"
+        Background="#07111f">
+    <Window.Resources>
+        <ResourceDictionary Source="SettingsStyles.xaml" />
+    </Window.Resources>
+
+    <Grid Margin="16">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="260" />
+            <ColumnDefinition Width="12" />
+            <ColumnDefinition Width="*" />
+        </Grid.ColumnDefinitions>
+
+        <!-- What the recording contains, for choosing variables, devices and axes -->
+        <Border Grid.Column="0" Style="{StaticResource Section}">
+            <DockPanel>
+                <TextBlock DockPanel.Dock="Top" Text="Recorded variables" Style="{StaticResource SectionHeader}" />
+                <TextBlock DockPanel.Dock="Bottom" Style="{StaticResource Hint}" Margin="0,8,0,8"
+                           Text="Plot lines can only show what was recorded, so variables are picked from this list; formulas, names, colors and ranges can be changed freely." />
+                <ScrollViewer VerticalScrollBarVisibility="Auto">
+                    <ItemsControl ItemsSource="{Binding RecordedVariables}">
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                                <!-- Explicit Foreground: the implicit TextBlock style doesn't reach into data templates. -->
+                                <TextBlock Text="{Binding}" TextWrapping="Wrap" Margin="0,0,0,4" Foreground="#eaf4ff" />
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                </ScrollViewer>
+            </DockPanel>
+        </Border>
+
+        <Border Grid.Column="2" Style="{StaticResource Section}" Padding="12,10,12,10">
+            <DockPanel>
+                <TextBlock DockPanel.Dock="Top" Style="{StaticResource Hint}" Text="{Binding Note}" />
+                <local:PlotLinesEditorView DataContext="{Binding PlotLinesEditor}" />
+            </DockPanel>
+        </Border>
+
+        <TextBlock Grid.Row="1" Grid.ColumnSpan="3" Text="{Binding ErrorText}" Foreground="IndianRed" TextWrapping="Wrap" Margin="0,0,0,8">
+            <TextBlock.Style>
+                <Style TargetType="TextBlock">
+                    <Style.Triggers>
+                        <DataTrigger Binding="{Binding IsValid}" Value="True">
+                            <Setter Property="Visibility" Value="Collapsed" />
+                        </DataTrigger>
+                    </Style.Triggers>
+                </Style>
+            </TextBlock.Style>
+        </TextBlock>
+
+        <DockPanel Grid.Row="2" Grid.ColumnSpan="3" LastChildFill="True">
+            <Button DockPanel.Dock="Left" Content="Use default plot lines" Height="28" Margin="0,0,8,0" Command="{Binding UseDefaultsCommand}"
+                    ToolTip="Replace this recording's plot lines with the default ones from Settings" />
+            <Button DockPanel.Dock="Left" Content="Save as default plot lines" Height="28" Margin="0,0,12,0" Click="SaveAsDefaults_Click"
+                    IsEnabled="{Binding IsValid}" ToolTip="Make these plot lines the defaults in Settings, used for new recordings" />
+            <Button DockPanel.Dock="Right" Content="Cancel" Width="80" Height="28" IsCancel="True" />
+            <Button DockPanel.Dock="Right" Content="OK" Width="80" Height="28" Margin="0,0,8,0" IsDefault="True"
+                    IsEnabled="{Binding IsValid}" Click="OkButton_Click" />
+            <TextBlock Text="{Binding StatusText}" Style="{StaticResource Hint}" Margin="0,0,12,0" VerticalAlignment="Center" />
+        </DockPanel>
+    </Grid>
+</Window>

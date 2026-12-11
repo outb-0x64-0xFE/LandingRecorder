@@ -15,12 +15,8 @@ namespace LandingRecorder.ViewModels;
 /// </summary>
 public sealed class SettingsViewModel : ObservableObject
 {
-    private const string NoJoystickOption = "None";
-
     private readonly AppSettings _original;
-    private readonly List<string?> _joystickValues = [];
-    private readonly Func<string?, IReadOnlyList<JoystickAxis>> _getAvailableAxes;
-    private int _selectedJoystickIndex;
+    private readonly VariableCatalog _catalog;
     private bool _videoRecordingEnabled;
     private string _simProcessName;
     private string _autoStartHeightText;
@@ -34,35 +30,14 @@ public sealed class SettingsViewModel : ObservableObject
     private string _runwayMarginBeforeText;
     private string _runwayMarginAfterText;
     private string? _errorText;
-    private PlotLineEditorViewModel? _selectedPlotLine;
 
-    /// <param name="getAvailableAxes">Returns the axes of the attached joystick with the given name (empty if none).</param>
-    public SettingsViewModel(AppSettings current, IReadOnlyList<string> attachedJoystickNames, Func<string?, IReadOnlyList<JoystickAxis>> getAvailableAxes)
+    /// <param name="catalog">The game controllers to offer (a free catalog); refreshed here, and again by <see cref="RefreshDevicesCommand"/>.</param>
+    public SettingsViewModel(AppSettings current, VariableCatalog catalog)
     {
         _original = current;
-        _getAvailableAxes = getAvailableAxes;
-        JoystickAxisOptions = Enum.GetValues<JoystickAxis>().Select(axis => new JoystickAxisOption(axis)).ToList();
-
-        // JoystickOptions (display text) and _joystickValues (the JoystickName each maps to) are parallel lists.
-        // "None" (null) always comes first. A saved device that isn't attached right now is kept as an
-        // explicit "(not connected)" entry so pressing OK while it's unplugged doesn't silently reset it.
-        var options = new List<string> { NoJoystickOption };
-        _joystickValues.Add(null);
-        foreach (var name in attachedJoystickNames)
-        {
-            options.Add(name);
-            _joystickValues.Add(name);
-        }
-
-        if (current.JoystickName is not null && !attachedJoystickNames.Contains(current.JoystickName))
-        {
-            options.Add($"{current.JoystickName} (not connected)");
-            _joystickValues.Add(current.JoystickName);
-        }
-
-        JoystickOptions = options;
-        _selectedJoystickIndex = Math.Max(0, _joystickValues.IndexOf(current.JoystickName));
-        UpdateAxisAvailability();
+        _catalog = catalog;
+        _catalog.Refresh();
+        UpdateDeviceSummaries();
 
         _videoRecordingEnabled = current.VideoRecordingEnabled;
         _simProcessName = current.SimProcessName;
@@ -77,88 +52,45 @@ public sealed class SettingsViewModel : ObservableObject
         _runwayMarginBeforeText = Format(current.RunwayViewMarginBeforeFeet);
         _runwayMarginAfterText = Format(current.RunwayViewMarginAfterFeet);
 
-        foreach (var line in current.PlotLines)
-        {
-            AddPlotLineEditor(new PlotLineEditorViewModel(line, JoystickAxisOptions));
-        }
-
-        _selectedPlotLine = PlotLines.FirstOrDefault();
-
-        AddPlotLineCommand = new RelayCommand(() =>
-        {
-            var line = new PlotLineEditorViewModel(new PlotLineSettings
-            {
-                Name = $"Line {PlotLines.Count + 1}",
-                ShortName = $"L{PlotLines.Count + 1}",
-                Variables = [new PlotVariable()],
-            }, JoystickAxisOptions);
-            AddPlotLineEditor(line);
-            SelectedPlotLine = line;
-            Validate();
-        });
-        RemovePlotLineCommand = new RelayCommand(RemoveSelectedPlotLine, () => SelectedPlotLine is not null);
-        MovePlotLineUpCommand = new RelayCommand(() => MoveSelectedPlotLine(-1), () => SelectedPlotLine is not null && PlotLines.IndexOf(SelectedPlotLine) > 0);
-        MovePlotLineDownCommand = new RelayCommand(() => MoveSelectedPlotLine(1), () => SelectedPlotLine is not null && PlotLines.IndexOf(SelectedPlotLine) < PlotLines.Count - 1);
+        PlotLinesEditor = new PlotLinesEditorViewModel(current.PlotLines, _catalog);
+        PlotLinesEditor.Changed += (_, _) => Validate();
+        RefreshDevicesCommand = new RelayCommand(RefreshDevices);
 
         Validate();
     }
 
     // --- Plot lines ---
-    public ObservableCollection<PlotLineEditorViewModel> PlotLines { get; } = [];
+    /// <summary>The default plot lines: copied into each new recording, and used for recordings that have none stored.</summary>
+    public PlotLinesEditorViewModel PlotLinesEditor { get; }
 
-    public PlotLineEditorViewModel? SelectedPlotLine
+    // --- Game controllers ---
+    /// <summary>One line per attached game controller with the axes it was detected to have, e.g. "T.16000M: X, Y, Slider 1".</summary>
+    public ObservableCollection<string> DeviceSummaries { get; } = [];
+
+    public bool HasNoDevices => DeviceSummaries.Count == 0;
+
+    public ICommand RefreshDevicesCommand { get; }
+
+    /// <summary>Re-enumerates the game controllers and updates the overview and every variable row's pickers.</summary>
+    private void RefreshDevices()
     {
-        get => _selectedPlotLine;
-        set
-        {
-            if (SetProperty(ref _selectedPlotLine, value))
-            {
-                OnPropertyChanged(nameof(HasSelectedPlotLine));
-            }
-        }
+        _catalog.Refresh();
+        UpdateDeviceSummaries();
+        PlotLinesEditor.RefreshDevices();
     }
 
-    public bool HasSelectedPlotLine => SelectedPlotLine is not null;
-
-    public ICommand AddPlotLineCommand { get; }
-
-    public ICommand RemovePlotLineCommand { get; }
-
-    public ICommand MovePlotLineUpCommand { get; }
-
-    public ICommand MovePlotLineDownCommand { get; }
-
-    public IReadOnlyList<string> JoystickOptions { get; }
-
-    public int SelectedJoystickIndex
+    private void UpdateDeviceSummaries()
     {
-        get => _selectedJoystickIndex;
-        set
+        DeviceSummaries.Clear();
+        foreach (var device in _catalog.Devices)
         {
-            if (SetProperty(ref _selectedJoystickIndex, value))
-            {
-                UpdateAxisAvailability();
-            }
+            var axes = _catalog.AxesOf(device);
+            DeviceSummaries.Add(axes.Count == 0
+                ? $"{device}: no axes"
+                : $"{device}: {string.Join(", ", axes.Select(PlotVariable.AxisDisplayName))}");
         }
-    }
 
-    /// <summary>Shared, fixed list of all joystick axes for the variable rows' axis pickers.</summary>
-    public IReadOnlyList<JoystickAxisOption> JoystickAxisOptions { get; }
-
-    private string? SelectedJoystickName =>
-        SelectedJoystickIndex >= 0 && SelectedJoystickIndex < _joystickValues.Count ? _joystickValues[SelectedJoystickIndex] : null;
-
-    /// <summary>
-    /// Marks the axes the dialog's selected joystick actually has. With None, or a device that isn't attached
-    /// (so its axes can't be queried), every axis stays enabled rather than locking the picker.
-    /// </summary>
-    private void UpdateAxisAvailability()
-    {
-        var available = _getAvailableAxes(SelectedJoystickName);
-        foreach (var option in JoystickAxisOptions)
-        {
-            option.IsAvailable = available.Count == 0 || available.Contains(option.Axis);
-        }
+        OnPropertyChanged(nameof(HasNoDevices));
     }
 
     public bool VideoRecordingEnabled
@@ -269,13 +201,8 @@ public sealed class SettingsViewModel : ObservableObject
             throw new InvalidOperationException(ErrorText);
         }
 
-        var joystickName = SelectedJoystickIndex >= 0 && SelectedJoystickIndex < _joystickValues.Count
-            ? _joystickValues[SelectedJoystickIndex]
-            : _original.JoystickName;
-
         return _original with
         {
-            JoystickName = joystickName,
             VideoRecordingEnabled = VideoRecordingEnabled,
             SimProcessName = SimProcessName.Trim(),
             AutoStartHeightFeet = Parse(AutoStartHeightText),
@@ -288,7 +215,7 @@ public sealed class SettingsViewModel : ObservableObject
             TouchdownZoneLengthFeet = Parse(TouchdownZoneLengthText),
             RunwayViewMarginBeforeFeet = Parse(RunwayMarginBeforeText),
             RunwayViewMarginAfterFeet = Parse(RunwayMarginAfterText),
-            PlotLines = PlotLines.Select(line => line.ToSettings()).ToList(),
+            PlotLines = PlotLinesEditor.ToSettings(),
         };
     }
 
@@ -312,7 +239,7 @@ public sealed class SettingsViewModel : ObservableObject
             : !TryParse(RunwayMarginBeforeText, out var marginBefore) || marginBefore < 0
                 || !TryParse(RunwayMarginAfterText, out var marginAfter) || marginAfter < 0
                 ? "Runway view margins must be zero or a positive number of feet."
-            : ValidatePlotLines();
+            : PlotLinesEditor.Validate();
     }
 
     private static bool IsValidFolderPath(string path) =>
@@ -325,71 +252,6 @@ public sealed class SettingsViewModel : ObservableObject
         return folder.Length == 0 || string.Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder)), Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory), StringComparison.OrdinalIgnoreCase)
             ? null
             : folder;
-    }
-
-    private string? ValidatePlotLines()
-    {
-        // Each simvar is requested from SimConnect (and recorded) once, so it can only have one units string.
-        var unitsByName = new Dictionary<string, (string Units, string LineName)>(StringComparer.OrdinalIgnoreCase);
-        foreach (var line in PlotLines)
-        {
-            if (line.Validate() is string lineError)
-            {
-                return $"Plot line '{line.Name}': {lineError}";
-            }
-
-            foreach (var variable in line.Variables.Where(variable => variable.IsSimVar))
-            {
-                var name = variable.Name.Trim();
-                var units = variable.Units.Trim();
-
-                if (unitsByName.TryGetValue(name, out var existing) && !string.Equals(existing.Units, units, StringComparison.OrdinalIgnoreCase))
-                {
-                    return $"'{name}' is used with units '{existing.Units}' in '{existing.LineName}' and '{units}' in '{line.Name}'; use the same units.";
-                }
-
-                unitsByName[name] = (units, line.Name);
-            }
-        }
-
-        return null;
-    }
-
-    private void AddPlotLineEditor(PlotLineEditorViewModel line)
-    {
-        line.Changed += (_, _) => Validate();
-        PlotLines.Add(line);
-    }
-
-    private void RemoveSelectedPlotLine()
-    {
-        if (SelectedPlotLine is not { } line)
-        {
-            return;
-        }
-
-        var index = PlotLines.IndexOf(line);
-        PlotLines.Remove(line);
-        SelectedPlotLine = PlotLines.Count == 0 ? null : PlotLines[Math.Min(index, PlotLines.Count - 1)];
-        Validate();
-    }
-
-    private void MoveSelectedPlotLine(int offset)
-    {
-        if (SelectedPlotLine is not { } line)
-        {
-            return;
-        }
-
-        var index = PlotLines.IndexOf(line);
-        var newIndex = index + offset;
-        if (newIndex < 0 || newIndex >= PlotLines.Count)
-        {
-            return;
-        }
-
-        PlotLines.Move(index, newIndex);
-        SelectedPlotLine = line;
     }
 
     private static string Format(double value) => value.ToString(CultureInfo.CurrentCulture);

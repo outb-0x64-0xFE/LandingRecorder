@@ -201,6 +201,28 @@ public partial class MainWindow : Window
         }
     }
 
+    private void RecordingPlotLinesButton_Click(object sender, RoutedEventArgs e)
+    {
+        var window = new RecordingPlotLinesWindow(_viewModel.CreateRecordingPlotLinesEditor(), _viewModel.SaveDefaultPlotLines) { Owner = this };
+        if (window.ShowDialog() != true || window.DataContext is not RecordingPlotLinesViewModel editor)
+        {
+            return;
+        }
+
+        try
+        {
+            if (_viewModel.ApplyRecordingPlotLines(editor.ToSettings()) is null)
+            {
+                MessageBox.Show(this, "The plot lines are applied. This recording isn't in a file yet; use Save to store it with them.",
+                    "Plot lines", MessageBoxButton.OK, MessageBoxImage.Information);
+            }
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, $"Failed to save the recording's plot lines: {ex.Message}", "Save Error", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+    }
+
     private void LoadButton_Click(object sender, RoutedEventArgs e)
     {
         var dialog = new OpenFileDialog
@@ -1076,13 +1098,22 @@ public partial class MainWindow : Window
         _viewModel.SetPlotLineRange(drag.Line, drag.StartMin + shift, drag.StartMax + shift);
     }
 
+    // Frozen plot-line brushes by hex string, so redraws don't re-parse colors and allocate brushes per line.
+    private static readonly Dictionary<string, SolidColorBrush> BrushCache = [];
+
     private static SolidColorBrush CreateBrush(string hexColor)
     {
+        if (BrushCache.TryGetValue(hexColor, out var cached))
+        {
+            return cached;
+        }
+
+        var color = Colors.White;
         try
         {
-            if (ColorConverter.ConvertFromString(hexColor) is Color color)
+            if (ColorConverter.ConvertFromString(hexColor) is Color parsed)
             {
-                return new SolidColorBrush(color);
+                color = parsed;
             }
         }
         catch (FormatException)
@@ -1090,7 +1121,7 @@ public partial class MainWindow : Window
             // Settings validation normally prevents this; fall back to white for a hand-edited settings.json.
         }
 
-        return new SolidColorBrush(Colors.White);
+        return BrushCache[hexColor] = Freeze(new SolidColorBrush(color));
     }
 
     private void AddLine(double x1, double y1, double x2, double y2, Brush brush, double opacity)

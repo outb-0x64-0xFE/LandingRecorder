@@ -3,124 +3,145 @@ using SharpDX.DirectInput;
 
 namespace LandingRecorder.Services;
 
+/// <summary>
+/// DirectInput game controllers: enumeration, per-device axis discovery, and reading the axes plot lines use.
+/// Any number of devices can be acquired at once (e.g. stick + throttle + pedals); devices are identified by
+/// product name, made unique with a " (2)", " (3)"... suffix when identical devices are attached.
+/// </summary>
 public sealed class JoystickInputService : IDisposable
 {
     private readonly List<DeviceInstance> _deviceInstances = [];
     private readonly List<string> _deviceNames = [];
+    private readonly Dictionary<string, Joystick> _acquired = [];
+    // Reused by ReadAxes: each device is polled once per tick however many of its axes are read.
+    private readonly Dictionary<string, JoystickState?> _tickStates = [];
     private DirectInput? _directInput;
-    private Joystick? _gamepad;
 
-    /// <summary>Names of the attached DirectInput devices (no "None" entry; that's a UI concept).</summary>
+    /// <summary>Names of the attached game controllers, in enumeration order.</summary>
     public IReadOnlyList<string> DeviceNames => _deviceNames;
 
-    /// <summary>Name of the selected device, or null when no joystick is selected (None).</summary>
-    public string? SelectedDeviceName { get; private set; }
+    /// <summary>Whether <paramref name="deviceName"/> is attached and acquired, i.e. its axes are being read.</summary>
+    public bool IsAcquired(string deviceName) => _acquired.ContainsKey(deviceName);
 
-    /// <summary>Re-enumerates devices, then selects <paramref name="deviceName"/> (see <see cref="SelectDevice"/>).</summary>
-    public void RefreshDevices(string? deviceName)
+    /// <summary>Re-enumerates the attached devices, then acquires <paramref name="devicesToAcquire"/> (see <see cref="AcquireDevices"/>).</summary>
+    public void RefreshDevices(IEnumerable<string> devicesToAcquire)
     {
-        ReleaseGamepad();
+        ReleaseAll();
         _deviceInstances.Clear();
         _deviceNames.Clear();
 
         try
         {
             _directInput ??= new DirectInput();
-            _deviceInstances.AddRange(_directInput.GetDevices(DeviceType.Gamepad, DeviceEnumerationFlags.AllDevices));
+            // Every game controller (joysticks, gamepads, yokes, throttles, pedals), not just one device type.
+            _deviceInstances.AddRange(_directInput.GetDevices(DeviceClass.GameControl, DeviceEnumerationFlags.AttachedOnly));
 
-            if (_deviceInstances.Count == 0)
+            foreach (var device in _deviceInstances)
             {
-                _deviceInstances.AddRange(_directInput.GetDevices(DeviceType.Joystick, DeviceEnumerationFlags.AllDevices));
-            }
+                var baseName = device.ProductName ?? device.InstanceName;
+                var name = baseName;
+                for (var number = 2; _deviceNames.Contains(name); number++)
+                {
+                    name = $"{baseName} ({number})";
+                }
 
-            _deviceNames.AddRange(_deviceInstances.Select(device => device.ProductName ?? device.InstanceName));
+                _deviceNames.Add(name);
+            }
         }
         catch (Exception ex)
         {
             _deviceInstances.Clear();
             _deviceNames.Clear();
-            AppLogger.WriteLine($"Failed to enumerate joysticks: {ex.Message}");
+            AppLogger.WriteLine($"Failed to enumerate game controllers: {ex.Message}");
         }
 
-        SelectDevice(deviceName);
+        AcquireDevices(devicesToAcquire);
     }
 
     /// <summary>
-    /// Selects the attached device with this name. Null selects None (joystick input disabled); a name
-    /// that isn't attached also ends up as None rather than silently recording a different device.
+    /// Releases every device, then acquires those of <paramref name="deviceNames"/> that are attached. A device
+    /// that isn't attached is just skipped (logged), so its axes aren't recorded rather than read as zero.
     /// </summary>
-    public void SelectDevice(string? deviceName)
+    public void AcquireDevices(IEnumerable<string> deviceNames)
     {
-        ReleaseGamepad();
-        SelectedDeviceName = null;
+        ReleaseAll();
 
-        if (deviceName is null)
+        foreach (var deviceName in deviceNames.Distinct())
+        {
+            var index = _deviceNames.IndexOf(deviceName);
+            if (index < 0)
+            {
+                AppLogger.WriteLine($"Game controller '{deviceName}' is not attached; its axes won't be recorded.");
+                continue;
+            }
+
+            Joystick? device = null;
+            try
+            {
+                _directInput ??= new DirectInput();
+                device = new Joystick(_directInput, _deviceInstances[index].InstanceGuid);
+                device.Acquire();
+                _acquired[deviceName] = device;
+            }
+            catch (Exception ex)
+            {
+                device?.Dispose();
+                AppLogger.WriteLine($"Failed to acquire game controller '{deviceName}': {ex.Message}");
+            }
+        }
+    }
+
+    /// <summary>
+    /// Polls each acquired device once and writes each requested axis, as percent of full deflection, into
+    /// <paramref name="values"/> under its <see cref="JoystickAxisRef.RecordKey"/>. Raw 0..65535 maps to -100..+100
+    /// for every axis, keeping DirectInput's own direction (no inversion; a plot line inverts in its formula,
+    /// e.g. "-x1"). Axes of devices that aren't acquired, or whose read failed, get no value at this point.
+    /// </summary>
+    public void ReadAxes(IReadOnlyCollection<JoystickAxisRef> axes, IDictionary<string, double> values)
+    {
+        if (axes.Count == 0 || _acquired.Count == 0)
         {
             return;
         }
 
-        var index = _deviceNames.IndexOf(deviceName);
-        if (index < 0)
+        _tickStates.Clear();
+        foreach (var axis in axes)
         {
-            AppLogger.WriteLine($"Joystick '{deviceName}' is not attached; joystick input disabled.");
-            return;
-        }
+            if (!_acquired.TryGetValue(axis.Device, out var device))
+            {
+                continue;
+            }
 
-        try
-        {
-            _directInput ??= new DirectInput();
-            _gamepad = new Joystick(_directInput, _deviceInstances[index].InstanceGuid);
-            _gamepad.Properties.BufferSize = 128;
-            _gamepad.Acquire();
-            SelectedDeviceName = deviceName;
-        }
-        catch (Exception ex)
-        {
-            ReleaseGamepad();
-            AppLogger.WriteLine($"Failed to acquire joystick '{deviceName}': {ex.Message}");
+            if (!_tickStates.TryGetValue(axis.Device, out var state))
+            {
+                state = TryReadState(device);
+                _tickStates[axis.Device] = state;
+            }
+
+            if (state is not null)
+            {
+                values[axis.RecordKey] = ToPercent(RawValue(state, axis.Axis));
+            }
         }
     }
 
-    /// <summary>
-    /// Polls the selected joystick once and writes each requested axis, as percent of full deflection, into
-    /// <paramref name="values"/> under its <see cref="PlotVariable.JoystickRecordKey"/>. Raw 0..65535 maps
-    /// to -100..+100 for every axis, keeping DirectInput's own direction (no inversion; a plot line inverts in
-    /// its formula, e.g. "-x1"). Returns false (writing nothing) when no joystick is selected.
-    /// </summary>
-    public bool ReadAxes(IReadOnlyCollection<JoystickAxis> axes, IDictionary<string, double> values)
+    private static JoystickState? TryReadState(Joystick device)
     {
-        if (_gamepad is null)
-        {
-            return false;
-        }
-
-        if (axes.Count == 0)
-        {
-            return true;
-        }
-
-        JoystickState? state = null;
         try
         {
-            _gamepad.Poll();
-            state = _gamepad.GetCurrentState();
+            device.Poll();
+            return device.GetCurrentState();
         }
         catch
         {
-            // Transient read failure (e.g. device momentarily lost): record 0 to keep the series continuous.
+            // Transient failure (e.g. device momentarily lost): no value rather than a made-up centered one.
+            return null;
         }
-
-        foreach (var axis in axes)
-        {
-            values[PlotVariable.JoystickRecordKey(axis)] = state is null ? 0 : ToPercent(RawValue(state, axis));
-        }
-
-        return true;
     }
 
     /// <summary>
-    /// Axes present on the attached device with this name (empty if it isn't attached). Uses the already
-    /// acquired device when it's the selected one, otherwise opens it briefly just to enumerate its objects.
+    /// Axes present on the attached device with this name (empty if it isn't attached). Uses the device
+    /// directly when it's acquired, otherwise opens it briefly just to enumerate its objects.
     /// </summary>
     public IReadOnlyList<JoystickAxis> GetAvailableAxes(string? deviceName)
     {
@@ -133,8 +154,8 @@ public sealed class JoystickInputService : IDisposable
         Joystick? temporary = null;
         try
         {
-            var device = _gamepad is not null && deviceName == SelectedDeviceName
-                ? _gamepad
+            var device = _acquired.TryGetValue(deviceName!, out var acquired)
+                ? acquired
                 : temporary = new Joystick(_directInput ??= new DirectInput(), _deviceInstances[index].InstanceGuid);
 
             var axes = new List<JoystickAxis>();
@@ -162,7 +183,7 @@ public sealed class JoystickInputService : IDisposable
         }
         catch (Exception ex)
         {
-            AppLogger.WriteLine($"Failed to enumerate axes of joystick '{deviceName}': {ex.Message}");
+            AppLogger.WriteLine($"Failed to enumerate axes of game controller '{deviceName}': {ex.Message}");
             return [];
         }
         finally
@@ -186,24 +207,27 @@ public sealed class JoystickInputService : IDisposable
         _ => 0,
     };
 
-    private void ReleaseGamepad()
+    private void ReleaseAll()
     {
-        try
+        foreach (var device in _acquired.Values)
         {
-            _gamepad?.Unacquire();
-            _gamepad?.Dispose();
-        }
-        catch
-        {
-            // Device may already be gone (unplugged); nothing more to release.
+            try
+            {
+                device.Unacquire();
+                device.Dispose();
+            }
+            catch
+            {
+                // Device may already be gone (unplugged); nothing more to release.
+            }
         }
 
-        _gamepad = null;
+        _acquired.Clear();
     }
 
     public void Dispose()
     {
-        ReleaseGamepad();
+        ReleaseAll();
         _directInput?.Dispose();
         _directInput = null;
     }

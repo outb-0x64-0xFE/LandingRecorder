@@ -25,13 +25,23 @@ public class ModelTests
         {
             PlotLines =
             [
-                new() { Name = "A", Variables = [PlotVariable.SimVar("G FORCE", "GForce"), PlotVariable.Joystick(JoystickAxis.Y)] },
-                new() { Name = "B", Variables = [PlotVariable.SimVar("g force", "GForce"), PlotVariable.SimVar("PLANE PITCH DEGREES", "degrees"), PlotVariable.Joystick(JoystickAxis.Y), PlotVariable.Joystick(JoystickAxis.RotationZ)] },
+                new() { Name = "A", Variables = [PlotVariable.SimVar("G FORCE", "GForce"), PlotVariable.Joystick(JoystickAxis.Y, device: "Stick")] },
+                new()
+                {
+                    Name = "B",
+                    Variables =
+                    [
+                        PlotVariable.SimVar("g force", "GForce"), PlotVariable.SimVar("PLANE PITCH DEGREES", "degrees"),
+                        PlotVariable.Joystick(JoystickAxis.Y, device: "Stick"), PlotVariable.Joystick(JoystickAxis.Z, device: "Throttle"),
+                        PlotVariable.Joystick(JoystickAxis.X), // no device chosen: not recorded
+                    ],
+                },
             ],
         };
 
         Assert.Equal(["G FORCE", "PLANE PITCH DEGREES"], settings.GetRecordedSimVars().Select(variable => variable.Name).ToList());
-        Assert.Equal([JoystickAxis.Y, JoystickAxis.RotationZ], settings.GetRecordedJoystickAxes());
+        Assert.Equal([new JoystickAxisRef("Stick", JoystickAxis.Y), new JoystickAxisRef("Throttle", JoystickAxis.Z)], settings.GetRecordedJoystickAxes());
+        Assert.Equal(["Stick", "Throttle"], settings.GetJoystickDevices());
     }
 
     [Theory]
@@ -42,6 +52,46 @@ public class ModelTests
     public void JoystickAxesHaveStableRecordKeys(JoystickAxis axis, string expectedKey)
     {
         Assert.Equal(expectedKey, PlotVariable.Joystick(axis).RecordKey);
+        Assert.Equal($"{expectedKey}@T.16000M", PlotVariable.Joystick(axis, device: "T.16000M").RecordKey);
+        Assert.Equal($"{expectedKey}@T.16000M", new JoystickAxisRef("T.16000M", axis).RecordKey);
+        // Recordings from before multiple devices are still matched through the legacy key.
+        Assert.Equal(expectedKey, PlotVariable.Joystick(axis, device: "T.16000M").LegacyRecordKey);
+    }
+
+    [Fact]
+    public void SimVarsHaveNoLegacyRecordKey()
+    {
+        Assert.Null(PlotVariable.SimVar("G FORCE", "GForce").LegacyRecordKey);
+        Assert.Null(PlotVariable.SimVar("G FORCE", "GForce").AxisRef);
+    }
+
+    [Fact]
+    public void LegacyJoystickNameMovesOntoVariablesWithoutDevice()
+    {
+        var json = """
+            {
+              "JoystickName": "Old Stick",
+              "PlotLines": [
+                { "Name": "A", "Variables": [ { "Source": "JoystickAxis", "Axis": "Y" }, { "Source": "JoystickAxis", "Axis": "Z", "Device": "Throttle" } ] },
+                { "Name": "B", "Variables": [ { "Source": "SimVar", "Name": "G FORCE", "Units": "GForce" } ] }
+              ]
+            }
+            """;
+
+        var settings = JsonSerializer.Deserialize<AppSettings>(json)!.MigrateLegacyJoystick();
+
+        Assert.Null(settings.JoystickName);
+        Assert.Equal("Old Stick", settings.PlotLines[0].Variables[0].Device);
+        Assert.Equal("Throttle", settings.PlotLines[0].Variables[1].Device);
+        Assert.Null(settings.PlotLines[1].Variables[0].Device);
+        Assert.DoesNotContain("JoystickName", JsonSerializer.Serialize(settings));
+    }
+
+    [Fact]
+    public void SettingsWithoutLegacyJoystickNameAreNotChangedByMigration()
+    {
+        var settings = new AppSettings();
+        Assert.Same(settings, settings.MigrateLegacyJoystick());
     }
 
     [Fact]
@@ -55,6 +105,9 @@ public class ModelTests
         Assert.Equal("""{"Source":"JoystickAxis","Axis":"Y","Scale":"Percent"}""", percentAxisJson);
         Assert.Equal("""{"Source":"JoystickAxis","Axis":"Y","Scale":"Degrees","MaxDeflectionDeg":30}""", degreesAxisJson);
         Assert.Equal(PlotVariable.Joystick(JoystickAxis.Y, AxisScale.Degrees, 30), JsonSerializer.Deserialize<PlotVariable>(degreesAxisJson));
+
+        var deviceAxisJson = JsonSerializer.Serialize(PlotVariable.Joystick(JoystickAxis.Z, device: "Throttle"));
+        Assert.Equal("""{"Source":"JoystickAxis","Device":"Throttle","Axis":"Z","Scale":"Percent"}""", deviceAxisJson);
     }
 
     [Fact]
@@ -160,6 +213,68 @@ public class ModelTests
         finally
         {
             File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public void RecordingRoundTripsItsPlotLines()
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"recording-test-{Guid.NewGuid():N}.json");
+        try
+        {
+            var lines = new List<PlotLineSettings>
+            {
+                new() { Name = "Throttle", ShortName = "Thr", Formula = "x1 / 2", Variables = [PlotVariable.Joystick(JoystickAxis.Z, AxisScale.Degrees, 30, "TWCS Throttle")] },
+                new() { Name = "Pitch", ShortName = "P", Formula = "-x1", Variables = [PlotVariable.SimVar("PLANE PITCH DEGREES", "degrees")] },
+            };
+            new Recording(new Dictionary<string, string>(), [new DataPoint(0.0, new Dictionary<string, double>())], PlotLines: lines).Save(path);
+
+            var loaded = Recording.Load(path).PlotLines!;
+            Assert.Equal(2, loaded.Count);
+            Assert.Equal(lines[0] with { Variables = [] }, loaded[0] with { Variables = [] });
+            Assert.Equal(lines[0].Variables, loaded[0].Variables);
+            Assert.Equal(lines[1].Variables, loaded[1].Variables);
+
+            // A file without them (older format) loads with none, and none are written when there are none.
+            new Recording(new Dictionary<string, string>(), [new DataPoint(0.0, new Dictionary<string, double>())]).Save(path);
+            Assert.DoesNotContain("PlotLines", File.ReadAllText(path));
+            Assert.Null(Recording.Load(path).PlotLines);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Theory]
+    [InlineData("JoyY@T.16000M", true, JoystickAxis.Y, "T.16000M")]
+    [InlineData("JoySlider1@TWCS Throttle (2)", true, JoystickAxis.Slider1, "TWCS Throttle (2)")]
+    [InlineData("JoyRz", true, JoystickAxis.RotationZ, null)]      // legacy key: no device
+    [InlineData("joyy@Stick", true, JoystickAxis.Y, "Stick")]      // keys are matched case-insensitively
+    [InlineData("PLANE PITCH DEGREES", false, JoystickAxis.X, null)]
+    [InlineData("JoyY@", false, JoystickAxis.X, null)]
+    [InlineData("JoyW@Stick", false, JoystickAxis.X, null)]
+    public void JoystickRecordKeysParseBack(string key, bool isAxis, JoystickAxis expectedAxis, string? expectedDevice)
+    {
+        Assert.Equal(isAxis, PlotVariable.TryParseJoystickRecordKey(key, out var axis, out var device));
+        if (isAxis)
+        {
+            Assert.Equal(expectedAxis, axis);
+            Assert.Equal(expectedDevice, device);
+        }
+        else
+        {
+            Assert.Null(device);
+        }
+    }
+
+    [Fact]
+    public void JoystickRecordKeysRoundTrip()
+    {
+        foreach (var axis in Enum.GetValues<JoystickAxis>())
+        {
+            Assert.True(PlotVariable.TryParseJoystickRecordKey(new JoystickAxisRef("Stick", axis).RecordKey, out var parsedAxis, out var device));
+            Assert.Equal((axis, "Stick"), (parsedAxis, device));
         }
     }
 
