@@ -47,7 +47,8 @@ public sealed class WindowVideoRecorder : IDisposable
     private long _noFreeSlotDropCount;
     private long _channelFullDropCount;
     private long _frameArrivedStartTimestamp;
-    private bool _isRecording;
+    // Volatile: read by the WGC FrameArrived callback on its own thread, like _hasFirstFrame.
+    private volatile bool _isRecording;
     private bool _disposed;
     private volatile bool _hasFirstFrame;
     private long _firstFrameTimestampTicks;
@@ -250,14 +251,15 @@ public sealed class WindowVideoRecorder : IDisposable
     {
         var bitrate = (int)Math.Clamp(Width * Height * framesPerSecond * 0.10, 4_000_000, 50_000_000);
 
-        var attributes = new MediaAttributes(3);
+        // The sink writer keeps its own references to the attributes and media types, so ours are released here.
+        using var attributes = new MediaAttributes(3);
         attributes.Set(SinkWriterAttributeKeys.D3DManager, _dxgiDeviceManager);
         attributes.Set(SinkWriterAttributeKeys.ReadwriteEnableHardwareTransforms, 1);
         attributes.Set(SinkWriterAttributeKeys.DisableThrottling, 1);
 
         _sinkWriter = MediaFactory.CreateSinkWriterFromURL(outputPath, null, attributes);
 
-        var outputType = new MediaType();
+        using var outputType = new MediaType();
         outputType.Set(MediaTypeAttributeKeys.MajorType, MediaTypeGuids.Video);
         outputType.Set(MediaTypeAttributeKeys.Subtype, MFVideoFormatH264);
         outputType.Set(MediaTypeAttributeKeys.AvgBitrate, bitrate);
@@ -267,7 +269,7 @@ public sealed class WindowVideoRecorder : IDisposable
         outputType.Set(MediaTypeAttributeKeys.PixelAspectRatio, Pack(1, 1));
         _sinkWriter.AddStream(outputType, out _sinkStreamIndex);
 
-        var inputType = new MediaType();
+        using var inputType = new MediaType();
         inputType.Set(MediaTypeAttributeKeys.MajorType, MediaTypeGuids.Video);
         inputType.Set(MediaTypeAttributeKeys.Subtype, VideoFormatGuids.Argb32);
         inputType.Set(MediaTypeAttributeKeys.InterlaceMode, (int)VideoInterlaceMode.Progressive);
@@ -280,7 +282,7 @@ public sealed class WindowVideoRecorder : IDisposable
             var sampleRate = _audioCapture!.SampleRate;
             var channels = _audioCapture.Channels;
 
-            var audioOutputType = new MediaType();
+            using var audioOutputType = new MediaType();
             audioOutputType.Set(MediaTypeAttributeKeys.MajorType, MediaTypeGuids.Audio);
             audioOutputType.Set(MediaTypeAttributeKeys.Subtype, AudioFormatGuids.Aac);
             audioOutputType.Set(MediaTypeAttributeKeys.AudioSamplesPerSecond, sampleRate);
@@ -288,7 +290,7 @@ public sealed class WindowVideoRecorder : IDisposable
             audioOutputType.Set(MediaTypeAttributeKeys.AvgBitrate, 192_000);
             _sinkWriter.AddStream(audioOutputType, out _sinkStreamIndexAudio);
 
-            var audioInputType = new MediaType();
+            using var audioInputType = new MediaType();
             audioInputType.Set(MediaTypeAttributeKeys.MajorType, MediaTypeGuids.Audio);
             audioInputType.Set(MediaTypeAttributeKeys.Subtype, AudioFormatGuids.Pcm);
             audioInputType.Set(MediaTypeAttributeKeys.AudioSamplesPerSecond, sampleRate);
@@ -660,7 +662,6 @@ public sealed class WindowVideoRecorder : IDisposable
 
         Stop();
         _disposed = true;
-        GC.SuppressFinalize(this);
     }
 
     private static GraphicsCaptureItem CreateCaptureItemForWindow(IntPtr windowHandle)
@@ -680,23 +681,23 @@ public sealed class WindowVideoRecorder : IDisposable
 
             try
             {
-            var interop = (IGraphicsCaptureItemInterop)Marshal.GetObjectForIUnknown(factoryPointer);
-            var itemId = GraphicsCaptureItemGuid;
-            var createResult = interop.CreateForWindow(windowHandle, ref itemId, out var itemPointer);
-            Marshal.ThrowExceptionForHR(createResult);
-            if (itemPointer == IntPtr.Zero)
-            {
-                throw new InvalidOperationException("Could not create a graphics capture item for the window.");
-            }
+                var interop = (IGraphicsCaptureItemInterop)Marshal.GetObjectForIUnknown(factoryPointer);
+                var itemId = GraphicsCaptureItemGuid;
+                var createResult = interop.CreateForWindow(windowHandle, ref itemId, out var itemPointer);
+                Marshal.ThrowExceptionForHR(createResult);
+                if (itemPointer == IntPtr.Zero)
+                {
+                    throw new InvalidOperationException("Could not create a graphics capture item for the window.");
+                }
 
-            try
-            {
-                return GraphicsCaptureItem.FromAbi(itemPointer);
-            }
-            finally
-            {
-                Marshal.Release(itemPointer);
-            }
+                try
+                {
+                    return GraphicsCaptureItem.FromAbi(itemPointer);
+                }
+                finally
+                {
+                    Marshal.Release(itemPointer);
+                }
             }
             finally
             {

@@ -25,6 +25,7 @@ internal sealed class ProcessLoopbackAudioCapture : IDisposable, ProcessLoopback
     private const int ShareModeShared = 0;
     private const uint StreamFlagsLoopback = 0x00020000;
     private const uint StreamFlagsEventCallback = 0x00040000;
+    private const uint BufferFlagsDataDiscontinuity = 0x1;
     private const uint BufferFlagsSilent = 0x2;
     private const long BufferDuration100ns = 2_000_000; // 200ms
     private const uint WaitObject0 = 0;
@@ -66,6 +67,9 @@ internal sealed class ProcessLoopbackAudioCapture : IDisposable, ProcessLoopback
     private Thread? _captureThread;
     private volatile bool _running;
     private bool _disposed;
+    // Packets lost before reaching the encoder (channel full) and gaps WASAPI reported; logged at Stop.
+    private int _droppedPackets;
+    private int _discontinuities;
 
     public ChannelReader<AudioChunk> Reader => _channel.Reader;
 
@@ -133,7 +137,6 @@ internal sealed class ProcessLoopbackAudioCapture : IDisposable, ProcessLoopback
 
         SampleRate = SourceSampleRate;
         Channels = SourceChannels;
-        _sourceBitsPerSample = SourceBitsPerSample;
 
         var format = new WAVEFORMATEX
         {
@@ -185,8 +188,6 @@ internal sealed class ProcessLoopbackAudioCapture : IDisposable, ProcessLoopback
         _captureThread.Start();
     }
 
-    private int _sourceBitsPerSample;
-
     private void CaptureLoop()
     {
         try
@@ -212,8 +213,16 @@ internal sealed class ProcessLoopbackAudioCapture : IDisposable, ProcessLoopback
                 {
                     Marshal.ThrowExceptionForHR(getBufferFn(_captureClient, out var dataPointer, out var framesToRead, out var bufferFlags, out _, out var qpcPosition));
 
+                    if ((bufferFlags & BufferFlagsDataDiscontinuity) != 0)
+                    {
+                        _discontinuities++;
+                    }
+
                     var pcm16 = ConvertToPcm16(dataPointer, (int)framesToRead, (bufferFlags & BufferFlagsSilent) != 0);
-                    _channel.Writer.TryWrite(new AudioChunk(pcm16, (int)framesToRead, qpcPosition));
+                    if (!_channel.Writer.TryWrite(new AudioChunk(pcm16, (int)framesToRead, qpcPosition)))
+                    {
+                        _droppedPackets++;
+                    }
 
                     Marshal.ThrowExceptionForHR(releaseBufferFn(_captureClient, framesToRead));
                     Marshal.ThrowExceptionForHR(getNextPacketSizeFn(_captureClient, out packetFrames));
@@ -240,12 +249,7 @@ internal sealed class ProcessLoopbackAudioCapture : IDisposable, ProcessLoopback
             return pcm16;
         }
 
-        if (_sourceBitsPerSample == 16)
-        {
-            Marshal.Copy(dataPointer, pcm16, 0, pcm16.Length);
-            return pcm16;
-        }
-
+        // The format is always 32-bit float (see Start).
         var floatSamples = new float[sampleCount];
         Marshal.Copy(dataPointer, floatSamples, 0, sampleCount);
         for (var i = 0; i < sampleCount; i++)
@@ -272,6 +276,11 @@ internal sealed class ProcessLoopbackAudioCapture : IDisposable, ProcessLoopback
         }
         _captureThread?.Join();
         _captureThread = null;
+
+        if (_droppedPackets > 0 || _discontinuities > 0)
+        {
+            AppLogger.WriteLine($"Process-specific audio capture: {_droppedPackets} packet(s) dropped (encoder behind), {_discontinuities} discontinuity(ies) reported by WASAPI.");
+        }
 
         try
         {

@@ -6,15 +6,19 @@ namespace LandingRecorder.Services;
 /// <summary>
 /// DirectInput game controllers: enumeration, per-device axis discovery, and reading the axes plot lines use.
 /// Any number of devices can be acquired at once (e.g. stick + throttle + pedals); devices are identified by
-/// product name, made unique with a " (2)", " (3)"... suffix when identical devices are attached.
+/// product name, made unique with a " (2)", " (3)"... suffix (in InstanceGuid order) when identical devices are attached.
 /// </summary>
 public sealed class JoystickInputService : IDisposable
 {
     private readonly List<DeviceInstance> _deviceInstances = [];
     private readonly List<string> _deviceNames = [];
     private readonly Dictionary<string, Joystick> _acquired = [];
-    // Reused by ReadAxes: each device is polled once per tick however many of its axes are read.
+    // Reused by ReadAxes: each device is polled once per frame however many of its axes are read.
     private readonly Dictionary<string, JoystickState?> _tickStates = [];
+    // Devices whose last read failed (e.g. unplugged), with when to try re-acquiring them next: polling a lost device
+    // throws, so it isn't polled on every frame but retried about once a second until it works again.
+    private readonly Dictionary<string, DateTime> _lostDevicesRetryUtc = [];
+    private static readonly TimeSpan LostDeviceRetryInterval = TimeSpan.FromSeconds(1);
     private DirectInput? _directInput;
 
     /// <summary>Names of the attached game controllers, in enumeration order.</summary>
@@ -34,7 +38,12 @@ public sealed class JoystickInputService : IDisposable
         {
             _directInput ??= new DirectInput();
             // Every game controller (joysticks, gamepads, yokes, throttles, pedals), not just one device type.
-            _deviceInstances.AddRange(_directInput.GetDevices(DeviceClass.GameControl, DeviceEnumerationFlags.AttachedOnly));
+            // Identical devices are numbered in InstanceGuid order rather than enumeration order: the GUID of a
+            // device stays the same on a PC, while the enumeration order may change between sessions, which would
+            // let "Name (2)" swap devices.
+            _deviceInstances.AddRange(_directInput.GetDevices(DeviceClass.GameControl, DeviceEnumerationFlags.AttachedOnly)
+                .OrderBy(device => device.ProductName ?? device.InstanceName, StringComparer.Ordinal)
+                .ThenBy(device => device.InstanceGuid));
 
             foreach (var device in _deviceInstances)
             {
@@ -114,7 +123,7 @@ public sealed class JoystickInputService : IDisposable
 
             if (!_tickStates.TryGetValue(axis.Device, out var state))
             {
-                state = TryReadState(device);
+                state = TryReadState(axis.Device, device);
                 _tickStates[axis.Device] = state;
             }
 
@@ -125,16 +134,44 @@ public sealed class JoystickInputService : IDisposable
         }
     }
 
-    private static JoystickState? TryReadState(Joystick device)
+    /// <summary>
+    /// Reads a device's state; null (no value rather than a made-up centered one) if it fails. A device that failed
+    /// (e.g. unplugged) is only retried — re-acquired, then polled — about once a second, so a lost device doesn't
+    /// throw on every frame, and a re-plugged one is picked up again within a second, mid-recording.
+    /// </summary>
+    private JoystickState? TryReadState(string deviceName, Joystick device)
     {
+        var lost = _lostDevicesRetryUtc.TryGetValue(deviceName, out var retryUtc);
+        if (lost && DateTime.UtcNow < retryUtc)
+        {
+            return null;
+        }
+
         try
         {
+            if (lost)
+            {
+                device.Acquire();
+            }
+
             device.Poll();
-            return device.GetCurrentState();
+            var state = device.GetCurrentState();
+            if (lost)
+            {
+                _lostDevicesRetryUtc.Remove(deviceName);
+                AppLogger.WriteLine($"Game controller '{deviceName}' is readable again.");
+            }
+
+            return state;
         }
-        catch
+        catch (Exception ex)
         {
-            // Transient failure (e.g. device momentarily lost): no value rather than a made-up centered one.
+            if (!lost)
+            {
+                AppLogger.WriteLine($"Game controller '{deviceName}' can't be read ({ex.Message}); retrying about once a second.");
+            }
+
+            _lostDevicesRetryUtc[deviceName] = DateTime.UtcNow + LostDeviceRetryInterval;
             return null;
         }
     }
@@ -223,6 +260,7 @@ public sealed class JoystickInputService : IDisposable
         }
 
         _acquired.Clear();
+        _lostDevicesRetryUtc.Clear();
     }
 
     public void Dispose()

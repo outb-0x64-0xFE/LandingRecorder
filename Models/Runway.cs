@@ -177,6 +177,16 @@ public static class RunwayGeometry
         return (north, east);
     }
 
+    /// <summary>
+    /// Splits a wind (blowing from <paramref name="windFromTrue"/>) into its components relative to a runway heading:
+    /// crosswind positive from the right, headwind positive on the nose (negative = tailwind).
+    /// </summary>
+    public static (double Crosswind, double Headwind) WindComponents(double windFromTrue, double windSpeed, double runwayHeadingTrue)
+    {
+        var relative = AngleDifference(windFromTrue, runwayHeadingTrue) * Math.PI / 180;
+        return (windSpeed * Math.Sin(relative), windSpeed * Math.Cos(relative));
+    }
+
     public static double DistanceFeet(double latitude1, double longitude1, double latitude2, double longitude2)
     {
         var (north, east) = OffsetFeet(latitude1, longitude1, latitude2, longitude2);
@@ -236,10 +246,15 @@ public static class RunwayGeometry
     }
 }
 
+/// <summary>One recorded position in a runway end's frame (feet past the landing threshold / right of centerline).</summary>
+/// <param name="StartsSegment">True where the path restarts after leaving this runway (e.g. a second approach after a go-around).</param>
+public readonly record struct RunwayPathPoint(double Along, double Cross, bool OnGround, bool Touchdown, bool StartsSegment);
+
 /// <summary>
-/// The runways relevant to the displayed data and, parallel to the points, the runway end each point is about.
-/// Maintained incrementally while recording (<see cref="Append"/>/<see cref="RemoveAt"/>), rebuilt when the
-/// runway set changes.
+/// The runways relevant to the displayed data and, parallel to the points, the runway end each point is about,
+/// plus each end's path (its points projected into its frame). Maintained incrementally while recording
+/// (<see cref="Append"/>), rebuilt when the runway set changes — so drawing a path never re-projects every point,
+/// however long the recording is.
 /// </summary>
 public sealed class RunwayTrack
 {
@@ -249,6 +264,9 @@ public sealed class RunwayTrack
     private readonly List<RunwayInfo> _runways = [];
     private readonly List<RunwayEnd> _ends = [];
     private readonly List<int?> _assignments = [];
+    private readonly List<List<RunwayPathPoint>> _paths = [];
+    // Per end: index of the last point assigned to it, to tell where its path restarts.
+    private readonly List<int> _lastIndexByEnd = [];
 
     public IReadOnlyList<RunwayInfo> Runways => _runways;
 
@@ -257,48 +275,64 @@ public sealed class RunwayTrack
     /// <summary>Index into <see cref="Ends"/> for each point, or null when the point isn't about any runway.</summary>
     public IReadOnlyList<int?> Assignments => _assignments;
 
-    public void Clear()
-    {
-        _runways.Clear();
-        _ends.Clear();
-        _assignments.Clear();
-    }
+    /// <summary>The points about end <paramref name="endIndex"/>, in its frame, in recording order.</summary>
+    public IReadOnlyList<RunwayPathPoint> PathOf(int endIndex) => _paths[endIndex];
+
+    public void Clear() => Reset([], []);
 
     /// <summary>Replaces the runway set and reassigns every point.</summary>
     public void Reset(IEnumerable<RunwayInfo> runways, IReadOnlyList<DataPoint> points)
     {
+        var distinct = runways.Distinct().ToList();
         _runways.Clear();
-        _runways.AddRange(runways.Distinct());
+        _runways.AddRange(distinct);
         _ends.Clear();
         _ends.AddRange(_runways.SelectMany(runway => runway.Ends));
         _assignments.Clear();
+        _paths.Clear();
+        _lastIndexByEnd.Clear();
+        foreach (var _ in _ends)
+        {
+            _paths.Add([]);
+            _lastIndexByEnd.Add(-2);
+        }
+
         foreach (var point in points)
         {
             Append(point);
         }
     }
 
-    /// <summary>Adds those of <paramref name="candidates"/> near <paramref name="sample"/>; true if any was new.</summary>
-    public bool AddNearbyRunways(IEnumerable<RunwayInfo> candidates, PositionSample sample, IReadOnlyList<DataPoint> points)
+    /// <summary>
+    /// Adds those of <paramref name="candidates"/> near <paramref name="sample"/> (reassigning every point if any
+    /// was new); returns the added runways (empty if none).
+    /// </summary>
+    public IReadOnlyList<RunwayInfo> AddNearbyRunways(IEnumerable<RunwayInfo> candidates, PositionSample sample, IReadOnlyList<DataPoint> points)
     {
         var added = candidates
             .Where(runway => !_runways.Contains(runway)
                 && RunwayGeometry.DistanceFeet(runway.Latitude, runway.Longitude, sample.Latitude, sample.Longitude) <= NearbyRunwayDistanceFeet)
+            .Distinct()
             .ToList();
-        if (added.Count == 0)
+        if (added.Count > 0)
         {
-            return false;
+            Reset([.. _runways, .. added], points);
         }
 
-        Reset([.. _runways, .. added], points);
-        return true;
+        return added;
     }
 
     public void Append(DataPoint point)
     {
-        var previous = _assignments.Count > 0 ? _assignments[^1] : null;
-        _assignments.Add(RunwayGeometry.AssignEnd(_ends, point.Position, previous));
+        var index = _assignments.Count;
+        var previous = index > 0 ? _assignments[^1] : null;
+        var end = RunwayGeometry.AssignEnd(_ends, point.Position, previous);
+        _assignments.Add(end);
+        if (end is int endIndex && point.Position is { } sample)
+        {
+            var (along, cross) = _ends[endIndex].Project(sample.Latitude, sample.Longitude);
+            _paths[endIndex].Add(new RunwayPathPoint(along, cross, sample.OnGround, point.TouchdownSim, StartsSegment: index != _lastIndexByEnd[endIndex] + 1));
+            _lastIndexByEnd[endIndex] = index;
+        }
     }
-
-    public void RemoveAt(int index) => _assignments.RemoveAt(index);
 }

@@ -237,4 +237,23 @@ public sealed record PlotLineSettings
 
     /// <summary>Decimal places for the value label and range text.</summary>
     public int Decimals { get; init; } = 1;
+
+    /// <summary>False when the default range can't be drawn (min not below max, or not finite).</summary>
+    [JsonIgnore]
+    public bool HasValidRange => double.IsFinite(Min) && double.IsFinite(Max) && Min < Max;
+
+    /// <summary>
+    /// Fills in what a hand-edited file may have nulled (a JSON null overrides the property initializers), so the
+    /// rest of the app can rely on non-null strings and lists. An invalid range or formula is kept as is: the line
+    /// is then shown as unavailable with the reason, rather than silently changed.
+    /// </summary>
+    public PlotLineSettings Normalized() => this with
+    {
+        Name = Name ?? "",
+        ShortName = ShortName ?? "",
+        Color = Color ?? "#FFFFFF",
+        Variables = Variables?.Where(variable => variable is not null).ToList() ?? [],
+        Formula = Formula ?? "",
+        Unit = Unit ?? "",
+    };
 }

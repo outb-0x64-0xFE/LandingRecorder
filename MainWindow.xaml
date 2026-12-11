@@ -20,6 +20,7 @@
             <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
             <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
 
         <StackPanel Orientation="Horizontal" HorizontalAlignment="Left" VerticalAlignment="Center">
@@ -33,15 +34,16 @@
                 </StackPanel>
             </Border>
 
-            <Button Content="{Binding RecordButtonLabel}" Width="100" Height="28" Margin="0,0,8,0" Command="{Binding ToggleRecordingCommand}" IsEnabled="{Binding IsSimConnected}" />
+            <Button Content="{Binding RecordButtonLabel}" Width="100" Height="28" Margin="0,0,8,0" Click="RecordButton_Click" IsEnabled="{Binding IsSimConnected}" />
             <Border Background="#12233c" CornerRadius="8" Padding="8,4" Margin="0,0,8,0">
                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                     <CheckBox IsChecked="{Binding AutoCaptureEnabled, Mode=TwoWay}" VerticalAlignment="Center" Margin="0,0,6,0" />
                     <TextBlock Text="{Binding AutoCaptureLabel}" Foreground="#eaf4ff" VerticalAlignment="Center" FontSize="12" />
                 </StackPanel>
             </Border>
-            <Button Content="Clean" Width="70" Height="28" Margin="0,0,8,0" Command="{Binding ResetCommand}" />
-            <Button x:Name="SaveButton" Content="Save" Width="70" Height="28" Margin="0,0,8,0" Click="SaveButton_Click" IsEnabled="{Binding CanSave}" />
+            <Button Content="Clean" Width="70" Height="28" Margin="0,0,8,0" Click="CleanButton_Click" IsEnabled="{Binding CanClean}" />
+            <Button x:Name="SaveButton" Content="Save" Width="70" Height="28" Margin="0,0,8,0" Click="SaveButton_Click" IsEnabled="{Binding CanSave}"
+                    ToolTip="Save the changed plot lines into this recording's own file (next to its video)" ToolTipService.ShowOnDisabled="True" />
             <Button x:Name="LoadButton" Content="Load" Width="70" Height="28" Margin="0,0,16,0" Click="LoadButton_Click" IsEnabled="{Binding CanLoad}" />
             <Button x:Name="RecordingPlotLinesButton" Content="Plot lines" Width="80" Height="28" Margin="0,0,8,0" Click="RecordingPlotLinesButton_Click"
                     IsEnabled="{Binding CanEditRecordingPlotLines}" ToolTip="Edit the plot lines stored in this recording" />
@@ -55,7 +57,8 @@
             <Border BorderBrush="#1f3150" BorderThickness="1" CornerRadius="16">
                 <Canvas x:Name="GraphCanvas" Background="Transparent"
                         MouseLeftButtonDown="GraphCanvas_MouseLeftButtonDown" MouseMove="GraphCanvas_MouseMove" MouseLeftButtonUp="GraphCanvas_MouseLeftButtonUp"
-                        MouseRightButtonDown="GraphCanvas_MouseRightButtonDown" MouseRightButtonUp="GraphCanvas_MouseRightButtonUp" />
+                        MouseRightButtonDown="GraphCanvas_MouseRightButtonDown" MouseRightButtonUp="GraphCanvas_MouseRightButtonUp"
+                        MouseWheel="GraphCanvas_MouseWheel" />
             </Border>
 
             <Border x:Name="LegendPanel" Background="#CC0B1220" BorderBrush="#1f3150" BorderThickness="1" CornerRadius="10"
@@ -139,7 +142,21 @@
             <Canvas x:Name="MagnifierCanvas" />
         </Grid>
 
-        <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,10,0,0">
+        <!-- The graph shows at most 30 s at a time; this scrolls through longer data (Shift+wheel over the graph
+             does the same). It follows live data while recording and pages along with video playback. -->
+        <DockPanel Grid.Row="2" Margin="0,6,0,0" IsEnabled="{Binding CanScrollView}">
+            <!-- Fixed minimum width so the scrollbar doesn't jitter as the numbers grow. -->
+            <TextBlock DockPanel.Dock="Right" Text="{Binding ViewRangeText}" Foreground="#8fa6c2" FontSize="11"
+                       VerticalAlignment="Center" Margin="10,0,0,0" MinWidth="170" TextAlignment="Right" />
+            <ScrollBar Orientation="Horizontal" Height="16" Minimum="0"
+                       Maximum="{Binding ViewScrollMaximum, Mode=OneWay}"
+                       ViewportSize="{Binding ViewWindowSeconds, Mode=OneWay}"
+                       LargeChange="{Binding ViewWindowSeconds, Mode=OneWay}" SmallChange="1"
+                       Value="{Binding ViewStartSeconds, Mode=TwoWay}"
+                       ToolTip="Scroll through time (or Shift+wheel over the graph)" />
+        </DockPanel>
+
+        <StackPanel Grid.Row="3" Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,10,0,0">
             <Button Content="Play" Width="70" Height="28" Margin="0,0,8,0" Command="{Binding PlayVideoCommand}" />
             <Button Content="Pause" Width="70" Height="28" Margin="0,0,20,0" Command="{Binding PauseVideoCommand}" />
             <TextBlock Text="Vol" Foreground="#eaf4ff" VerticalAlignment="Center" Margin="0,0,8,0"

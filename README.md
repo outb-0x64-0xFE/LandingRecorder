@@ -102,17 +102,18 @@ Neither the tests nor the capture test harness need the MSFS SDK.
 
 | Element | What it does |
 |---|---|
-| **Idle / Recording** | Shows whether a recording is in progress. |
+| **Idle / Recording / Unsaved changes** | Shows whether a recording is in progress, or whether the recording on screen has plot line changes that aren't saved yet. |
 | **SimConnect: connected / not connected** | Simulator connection status. The dot turns green when connected. |
 | **Start recording / Stop recording** | Starts or stops a recording manually. Available only while connected to the simulator. |
 | **Auto (100ft / +10s)** checkbox | Turns on automatic capture. The label shows the current start height and stop delay. See [Recording a landing](#recording-a-landing). |
-| **Clean** | Clears the current data and video from the screen. Files on disk are not touched. |
-| **Save** | Saves the data on screen to a JSON file of your choice. |
+| **Clean** | Clears the current data and video from the screen. Files on disk are not touched. Disabled while recording. |
+| **Save** | Saves changed plot lines into the recording's own `.json` file. See [Save, Load and Clean](#save-load-and-clean). |
 | **Load** | Opens a previously recorded JSON file, and its video if one is next to it. |
 | **Plot lines** | Edits the plot lines stored in the recording on screen. See [A recording's own plot lines](#a-recordings-own-plot-lines). Disabled while recording or when there is no data. |
 | **Settings** | Opens the [Settings](#settings) dialog. Disabled while recording. |
 | Graph area | Video of the landing with the plot lines drawn on top. The time axis runs along the bottom. |
 | **Data & Scale** panel | The legend: line visibility and Y scales. |
+| Scrollbar under the graph | Scrolls through data longer than 30 seconds (the graph shows 30 s at a time). See [Reviewing a recording](#reviewing-a-recording). |
 | **Play / Pause / Vol** | Video playback controls and volume. The "Vol" label is struck through when the volume is zero. |
 
 ### Connecting to the simulator
@@ -133,9 +134,15 @@ There are two ways to record, and you can combine them.
 
 You can change both values in [Settings](#settings). The manual button still works in auto mode. For example, you can stop an auto-started recording early, or start one by hand before reaching the start height. With **Auto** unticked, nothing starts or stops by itself.
 
+Auto capture doesn't start a recording while the **Settings** or **Plot lines** window is open, because their changes can't be applied during a recording. If you descend through the start height with one of them open, start the recording by hand.
+
 The **touchdown moment** is always stored in the recording, in both modes, and appears on the graph as a dashed yellow vertical line.
 
-During recording, the app stores the values of every variable used by the configured plot lines, about 60 times per second, and video of the simulator window at 60 fps. Recordings are limited to the most recent 10,000 data points, which is a little under 3 minutes.
+During recording, the app stores one data point **per simulator frame**: the values of every variable used by the plot lines, plus the game controller axes read at the same moment. At 60 fps that's 60 points per second; when the frame rate varies, the points simply arrive at varying intervals, each with its own exact time, so nothing is skipped or recorded twice. Video of the simulator window is recorded at 60 fps alongside. The data and the video share one clock, and when a recording stops its data is aligned so that time 0 is the video's first frame.
+
+There is **no length limit**. Points are stored compactly (roughly 55 MB per hour at 60 fps).
+
+While recording, the data is also written to a `flight-….json.partial` file next to where the recording will be saved, about once a second. It's deleted when the recording is saved normally. If the app or the PC stops during a recording, the next start finds that file, turns it into a normal `.json` recording (named `…-recovered.json`, `…-recovered-2.json`… if that name is taken; existing files are never overwritten), and tells you. At most about a second of data is lost. The video of such a recording may be incomplete or unplayable.
 
 ### Output files
 
@@ -158,8 +165,10 @@ With **Record runway situation** on (the default), each point also has a `Positi
 
 When a recording stops, or when you **Load** a file, the graph shows the data. If a matching `.mp4` exists next to the `.json`, the video appears behind the graph.
 
+- The graph shows **at most 30 seconds at a time**. For longer data, use the **scrollbar under the graph** (its text shows which part you're looking at, e.g. `185.0–215.0 s of 300.0 s`), or hold **Shift** and turn the mouse wheel over the graph. Data of 30 seconds or less is shown in full.
+- While **recording**, the graph follows the latest data. Scroll back to look at earlier data; scroll to the end again to follow the latest data.
 - **Click or drag on the graph** (left mouse button) to move the white cursor line. The video jumps to that moment, and every visible line shows a label with its value there, for example `Pitch 6.3°` or `AGL 2.4 ft`. The cursor also shows the time.
-- **Play / Pause** play the video. The cursor follows playback, so the value labels update as the video runs. Pressing Play at the end of the video starts again from the beginning.
+- **Play / Pause** play the video. The cursor follows playback, so the value labels update as the video runs. When the cursor gets near the right edge of the graph, the graph moves on by most of a page, so the cursor always stays in view and easy to grab. Pressing Play at the end of the video starts again from the beginning.
 - The video stays paused while you drag, and audio is muted during the drag to avoid choppy sound. If the video was playing before the drag, playback resumes when you release the mouse button.
 - The **dashed yellow line** marks the moment of touchdown.
 
@@ -222,10 +231,11 @@ Changes to ranges only affect the current view. They reset to the configured def
 ### Save, Load and Clean
 
 - **Load** opens a `.json` recording. If a `.mp4` with the same name is in the same folder, the video is opened as well.
-- **Save** writes the data on screen to a new `.json` file. Recordings are saved automatically when they stop, so you only need this to make a copy. The video file is not copied.
+- **Save** writes the recording on screen into **its own** `.json` file, the one next to its video. There's no file dialog and no "save as", because a copy elsewhere wouldn't be next to its video any more. Recordings are saved automatically when they stop, so Save is only needed after changing a recording's plot lines (see [A recording's own plot lines](#a-recordings-own-plot-lines)), and it's enabled only then. It's also enabled when a recording's automatic save failed (e.g. a full disk), to try again.
+- If the recording on screen has unsaved changes, **Load**, **Clean**, **Start recording** and closing the app first ask whether to save them (Yes / No / Cancel). An **auto-started** recording can't ask in the middle of an approach, so it saves them automatically.
 - **Clean** empties the graph and closes the video.
 
-Save, Load, Plot lines and Settings are disabled while a recording is in progress.
+Clean, Save, Load, Plot lines and Settings are disabled while a recording is in progress. When a recording starts, the previous recording's video is closed; the new recording's video opens when it stops.
 
 ### Settings
 
@@ -235,7 +245,7 @@ Changes in the Settings dialog apply only when you press **OK**, and are saved t
 
 - Lists every attached DirectInput game controller (stick, yoke, throttle, pedals, gamepad…) with the axes the app detected on it, e.g. `T.16000M: X, Y, Z rotation, Slider 1`. Click **Refresh** after plugging a device in while the dialog is open. Two identical devices are told apart as `Name` and `Name (2)`.
 - Which devices are recorded is not chosen here. Each joystick-axis variable of a plot line names its own device (see [Plot lines and formulas](#plot-lines-and-formulas)), and every device that some plot line uses is recorded, so you can record a stick, a throttle and pedals at the same time.
-- At the start of every recording, the app checks again which of these devices are present, so you can plug one back in at any time. The axes of a device that is missing aren't recorded, and the lines using them aren't drawn for that recording.
+- At the start of every recording, the app checks again which of these devices are present, so you can plug one back in at any time. The axes of a device that is missing aren't recorded, and the lines using them aren't drawn for that recording. If a device is unplugged *during* a recording, its values are left empty (a gap in the line) and it's picked up again within about a second of plugging it back in.
 
 **Video**
 
@@ -246,7 +256,7 @@ Changes in the Settings dialog apply only when you press **OK**, and are saved t
 
 - **Start below AGL (ft)**: auto-capture starts when the aircraft descends through this height above ground.
 - **Stop after touchdown (s)**: auto-capture stops this many seconds after touchdown.
-- **Save recordings to**: the folder where recordings (`.json` and `.mp4`) are saved automatically when they stop. **Load** and **Save** also open in this folder. By default it is the program's folder. Use **Browse…** to pick a folder, or clear the field to go back to the default. The folder is created when a recording starts, if it doesn't exist yet.
+- **Save recordings to**: the folder where recordings (`.json` and `.mp4`) are saved automatically when they stop. **Load** also opens in this folder. By default it is the program's folder. Use **Browse…** to pick a folder, or clear the field to go back to the default. The folder is created when a recording starts, if it doesn't exist yet.
 
 **Runway situation**
 
@@ -312,7 +322,7 @@ When you load a recording, each line is matched against the recorded variables a
 - **Everything else can be changed freely**: formulas, names, colors, ranges, scroll scaling, decimals, units, and each axis's Percent/Degrees scale.
 - A variable stored in the recording's lines that isn't in the data (for example, a device that was unplugged during the recording) is shown as "(not in recording)". Its line isn't drawn until you pick something that was recorded.
 - **Use default plot lines** replaces the lines with the defaults from Settings. **Save as default plot lines** makes these lines the defaults in Settings, for future recordings.
-- **OK** applies the lines and writes them into the recording's `.json` file. Settings are not changed. If the recording isn't in a file yet, use **Save** to store it with its lines.
+- **OK** applies the lines on screen, and the status shows **Unsaved changes**. Press **Save** in the main window to write them into the recording's `.json` file. Settings are not changed.
 
 ### Files next to the executable
 
@@ -320,6 +330,7 @@ When you load a recording, each line is matched against the recorded variables a
 |---|---|
 | `settings.json` | Your settings. Delete it to go back to the defaults. Any setting missing from the file uses its default value. |
 | `flight-*.json`, `flight-*.mp4` | Recordings, unless another folder is set in Settings (see [Output files](#output-files)). |
+| `flight-*.json.partial` | Only while recording: the crash-safety copy of the data, deleted when the recording is saved, and recovered on the next start if the app stopped mid-recording. |
 | `app.log` | Diagnostic log. It is kept across runs and rotated at 1 MB (`app-1.log` … `app-5.log`, newest has the highest number). Check it if video or a simvar doesn't record. |
 
 ---
@@ -328,6 +339,7 @@ When you load a recording, each line is matched against the recorded variables a
 
 - **Resizing the simulator window during a recording**, or switching to or from fullscreen, freezes the video for the rest of that recording. The next recording works normally.
 - **Go-around without touchdown:** auto-capture stops only after a touchdown. If you go around after an auto-started approach, recording continues until the next touchdown, or until you stop it manually. The same happens if you reset a flight from the air onto the runway.
+- **Very long recordings** are saved in one go when they stop, which can briefly freeze the window; the longer the recording, the longer the pause.
 
 ## Project layout
 

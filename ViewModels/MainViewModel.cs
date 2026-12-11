@@ -12,7 +12,18 @@ namespace LandingRecorder.ViewModels;
 
 public sealed class MainViewModel : ObservableObject, IDisposable
 {
-    private const int MaxPoints = 10000;
+    /// <summary>The window message the View forwards to <see cref="ProcessSimConnectMessages"/>.</summary>
+    public const int SimConnectWindowMessage = SimConnectService.WindowMessageId;
+
+    /// <summary>The graph shows at most this much time at once; longer data is scrolled (<see cref="ViewStartSeconds"/>).</summary>
+    public const double MaxViewSeconds = 30;
+
+    // While video plays, the view pages forward once the cursor passes this fraction of it, leaving the
+    // cursor at the remaining fraction from the left edge.
+    private const double AutoScrollTriggerFraction = 0.85;
+    private const double AutoScrollLeadFraction = 0.15;
+
+    private const int VideoFramesPerSecond = 60;
 
     private static readonly TimeSpan ConnectedTickInterval = TimeSpan.FromMilliseconds(16);
     private static readonly TimeSpan DisconnectedTickInterval = TimeSpan.FromSeconds(5);
@@ -21,6 +32,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     private static readonly TimeSpan AirportLookupInterval = TimeSpan.FromSeconds(30);
     private const double AirportLookupDistanceFeet = 3000 / RunwayGeometry.MetersPerFoot;
     private const double AirportLookupMinRepeatDistanceFeet = 300 / RunwayGeometry.MetersPerFoot;
+    // While recording, the known runways are checked for ones near the aircraft this often (or when new ones arrive).
+    private static readonly TimeSpan NearbyRunwayCheckInterval = TimeSpan.FromSeconds(1);
     // How long the auto-save at stop waits for runway data still on its way.
     private static readonly TimeSpan RunwayDataSaveWait = TimeSpan.FromSeconds(2);
     private const double RunwayZoomFactor = 1.1;
@@ -31,15 +44,30 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     private readonly SettingsService _settingsService;
     private readonly DispatcherTimer _timer;
     private readonly List<DataPoint> _points = [];
+    private readonly RelayCommand _resetCommand;
     private readonly RelayCommand _playVideoCommand;
     private readonly RelayCommand _pauseVideoCommand;
 
     private AppSettings _settings = new();
     private IReadOnlyList<JoystickAxisRef> _recordedJoystickAxes = [];
     private bool _isRecording;
-    private bool _autoCaptureEnabled = false;
+    private bool _autoCaptureEnabled;
+    private int _autoStartSuspensions;
+    // True while StartRecording/StopRecording runs, see BeginRecordingTransition.
+    private bool _recordingTransition;
     // Stopwatch (QPC) timestamp of data t=0: the same clock WGC stamps video frames with, see AlignToVideo.
     private long _startTimestamp;
+    // Name → slot layout shared by the live recording's points (compact values, see RecordedValues).
+    private RecordedValueLayout _valueLayout = new();
+    // Crash-safety journal of the live recording (and of a stopped one until its deferred save is written).
+    private RecordingJournalWriter? _journal;
+    // Set by each recorded frame; the next timer tick redraws (frames can arrive faster than redraws are useful).
+    private bool _graphDirty;
+
+    // The visible time window: [_viewStartSeconds, + ViewWindowSeconds]. While recording, the view follows the
+    // latest data unless the user scrolled back (following resumes when scrolled to the end again).
+    private double _viewStartSeconds;
+    private bool _followLatest;
 
     private bool _touchdownVisible = true;
     private bool _runwayVisible = true;
@@ -54,6 +82,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     // Set once the landing is under way (threshold crossed or touchdown): no lookups until climbing above the
     // lookup height again, since the runways are known by then and lookups during the rollout only cost the sim.
     private bool _airportLookupLanded;
+    private long _lastNearbyRunwayCheckTimestamp;
+    private int _knownRunwayCountAtLastCheck = -1;
     // A stopped recording's auto-save, held back briefly while runway data is still arriving.
     private string? _deferredSavePath;
     private DateTime _deferredSaveDeadlineUtc;
@@ -65,11 +95,17 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     // Plot lines of the displayed recording (copied from the defaults at recording start, or stored in the loaded
     // file); null means none of its own (no data, or a file from before plot lines were stored): the defaults apply.
     private IReadOnlyList<PlotLineSettings>? _recordingPlotLines;
-    // File the displayed recording was loaded from or last saved to; where edits of its plot lines are written.
+    // File the displayed recording was loaded from or saved to; where Save writes it.
     private string? _recordingFilePath;
+    // Plot lines applied but not yet written (see HasUnsavedChanges).
+    private bool _hasUnsavedChanges;
+    // When the auto-save failed: the file the recording should have been saved to (Save retries it), and the
+    // journal kept for recovery (deleted once Save succeeds).
+    private string? _unsavedRecordingPath;
+    private string? _keptJournalPath;
 
-    private double _previousHeightAboveGroundFeet = double.NaN;
-    private bool? _previousSimOnGround;
+    // The touchdown and auto-start edges between consecutive frames; reset on every connection change.
+    private readonly FlightEdgeDetector _flightEdges = new();
     private DateTime? _groundContactTimeUtc;
     private string? _videoOutputPath;
     private string? _recordingDataPath;
@@ -84,6 +120,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         _settingsService = settingsService;
 
         _simConnectService.ConnectionStateChanged += SimConnectService_ConnectionStateChanged;
+        _simConnectService.FrameReceived += SimConnectService_FrameReceived;
 
         _timer = new DispatcherTimer(DispatcherPriority.Render, Dispatcher.CurrentDispatcher)
         {
@@ -93,6 +130,11 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
         ToggleRecordingCommand = new RelayCommand(() =>
         {
+            if (_recordingTransition)
+            {
+                return; // A click pumped into the middle of a start/stop; see BeginRecordingTransition.
+            }
+
             if (IsRecording)
             {
                 StopRecording();
@@ -102,7 +144,9 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                 StartRecording();
             }
         });
-        ResetCommand = new RelayCommand(Reset);
+        // Not while recording: clearing the data under a live recording would save it without its header.
+        _resetCommand = new RelayCommand(Reset, () => !IsRecording);
+        ResetCommand = _resetCommand;
         _playVideoCommand = new RelayCommand(() => SetIsVideoPlaying(true), () => CanPlayVideo);
         _pauseVideoCommand = new RelayCommand(() => SetIsVideoPlaying(false), () => CanPauseVideo);
         PlayVideoCommand = _playVideoCommand;
@@ -117,7 +161,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         {
             if (SetProperty(ref _isRecording, value))
             {
-                OnPropertyChanged(nameof(RecordButtonLabel), nameof(StatusText), nameof(CanSave), nameof(CanLoad), nameof(CanOpenSettings), nameof(CanEditRecordingPlotLines));
+                OnPropertyChanged(nameof(RecordButtonLabel), nameof(StatusText), nameof(CanSave), nameof(CanLoad), nameof(CanOpenSettings), nameof(CanEditRecordingPlotLines), nameof(CanClean));
+                _resetCommand.RaiseCanExecuteChanged();
             }
         }
     }
@@ -128,18 +173,57 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         set => SetProperty(ref _autoCaptureEnabled, value);
     }
 
+    /// <summary>
+    /// Pauses auto-start until the returned object is disposed. The View holds it while the Settings or Plot lines
+    /// dialog is open: frames keep being handled under a modal dialog, and a recording started meanwhile would make
+    /// the dialog's OK fail (settings and a recording's plot lines can't be changed while recording).
+    /// </summary>
+    public IDisposable SuspendAutoStart()
+    {
+        _autoStartSuspensions++;
+        return new AutoStartSuspension(this);
+    }
+
+    private sealed class AutoStartSuspension(MainViewModel owner) : IDisposable
+    {
+        private bool _disposed;
+
+        public void Dispose()
+        {
+            if (!_disposed)
+            {
+                _disposed = true;
+                owner._autoStartSuspensions--;
+            }
+        }
+    }
+
     public string AutoCaptureLabel =>
         $"Auto ({_settings.AutoStartHeightFeet:0.#}ft / +{_settings.AutoStopDelayAfterTouchdownSeconds:0.#}s)";
 
     public string RecordButtonLabel => IsRecording ? "Stop recording" : "Start recording";
 
-    public string StatusText => IsRecording ? "Recording" : "Idle";
+    public string StatusText => IsRecording ? "Recording" : HasUnsavedChanges ? "Unsaved changes" : "Idle";
 
     public bool IsSimConnected => _simConnectService.IsConnected;
 
     public string SimConnectStatusText => IsSimConnected ? "SimConnect: connected" : "SimConnect: not connected";
 
-    public bool CanSave => !IsRecording && _points.Count > 0;
+    /// <summary>
+    /// Whether the displayed recording has changes its file doesn't have yet: plot lines applied in the Plot lines
+    /// window (OK applies them on screen; Save writes them).
+    /// </summary>
+    public bool HasUnsavedChanges => _hasUnsavedChanges;
+
+    /// <summary>
+    /// Save writes the displayed recording into its own file — there's no "save as": a copy elsewhere wouldn't be
+    /// next to its video. Enabled when there are unsaved changes, or when the recording isn't in its file at all
+    /// (its auto-save failed), to retry.
+    /// </summary>
+    public bool CanSave => !IsRecording && _points.Count > 0 && (HasUnsavedChanges || _recordingFilePath is null);
+
+    /// <summary>Clean is disabled while recording (see <see cref="ResetCommand"/>).</summary>
+    public bool CanClean => !IsRecording;
 
     public bool CanLoad => !IsRecording;
 
@@ -151,7 +235,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     /// <summary>The plot lines the displayed data is drawn with: its own, or the defaults from settings.json.</summary>
     private IReadOnlyList<PlotLineSettings> ActivePlotLines => _recordingPlotLines ?? _settings.PlotLines;
 
-    /// <summary>Folder the Load/Save dialogs open in: the configured recordings folder, if it exists.</summary>
+    /// <summary>Folder the Load dialog opens in: the configured recordings folder, if it exists.</summary>
     public string? RecordingsFolderForDialogs =>
         Directory.Exists(_settings.GetRecordingsFolder()) ? _settings.GetRecordingsFolder() : null;
 
@@ -186,6 +270,49 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             }
         }
     }
+
+    // --- Visible time window (the graph's horizontal scrollbar) ---
+    /// <summary>Time of the last point (points are in time order); 0 without data.</summary>
+    public double DurationSeconds => _points.Count > 0 ? Math.Max(0, _points[^1].TimeSeconds) : 0;
+
+    /// <summary>Width of the visible window: the whole data when shorter than <see cref="MaxViewSeconds"/> (at least 1 s).</summary>
+    public double ViewWindowSeconds => TimeWindow.WindowSeconds(DurationSeconds, MaxViewSeconds);
+
+    /// <summary>Largest <see cref="ViewStartSeconds"/>: 0 when everything fits, so the scrollbar has nothing to scroll.</summary>
+    public double ViewScrollMaximum => Math.Max(0, DurationSeconds - ViewWindowSeconds);
+
+    /// <summary>Start of the visible window (two-way bound to the scrollbar).</summary>
+    public double ViewStartSeconds
+    {
+        get => _viewStartSeconds;
+        set => ScrollViewTo(value);
+    }
+
+    public bool CanScrollView => ViewScrollMaximum > 0;
+
+    /// <summary>Text under the graph, e.g. "12.0–42.0 s of 190.3 s"; empty while everything fits.</summary>
+    public string ViewRangeText => CanScrollView
+        ? $"{_viewStartSeconds:0.0}–{_viewStartSeconds + ViewWindowSeconds:0.0} s of {DurationSeconds:0.0} s"
+        : "";
+
+    /// <summary>Scrolls the visible window (clamped); scrolling to the end resumes following live data.</summary>
+    public void ScrollViewTo(double startSeconds)
+    {
+        var start = Math.Clamp(double.IsFinite(startSeconds) ? startSeconds : 0, 0, ViewScrollMaximum);
+        _followLatest = start >= ViewScrollMaximum - 0.01;
+        if (start != _viewStartSeconds)
+        {
+            _viewStartSeconds = start;
+            NotifyViewChanged();
+            GraphInvalidated?.Invoke(this, EventArgs.Empty);
+        }
+    }
+
+    /// <summary>
+    /// Index range of the points to draw for the visible window, including one point on each side so lines run
+    /// to the edges. Empty (Count 0) without data.
+    /// </summary>
+    public (int First, int Count) GetVisiblePointRange() => TimeWindow.VisibleRange(_points, _viewStartSeconds, ViewWindowSeconds);
 
     /// <summary>Whether the runway view is shown: enabled in the legend and the displayed data has positions.</summary>
     public bool ShowRunwayView => RunwayVisible && _hasPositionData;
@@ -236,13 +363,22 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     public ICommand PauseVideoCommand { get; }
 
-    public void Initialize(IntPtr ownerWindowHandle)
+    /// <summary>
+    /// Loads settings, recovers recordings left behind by a crash, connects and starts the timer. Returns the
+    /// paths of the recovered recordings (for the View to tell the user).
+    /// </summary>
+    public IReadOnlyList<string> Initialize(IntPtr ownerWindowHandle)
     {
         ApplySettings(_settingsService.Load(), refreshJoysticks: true);
+        var recovered = RecoverJournals();
         _simConnectService.Connect(ownerWindowHandle);
         _timer.Start();
         GraphInvalidated?.Invoke(this, EventArgs.Empty);
+        return recovered;
     }
+
+    /// <summary>Handles SimConnect's window message: dispatches the waiting messages right away (see SimConnectService).</summary>
+    public void ProcessSimConnectMessages() => _simConnectService.ReceiveMessages();
 
     /// <summary>
     /// Builds an editable copy of the current settings for the Settings window. Its game controller list
@@ -270,10 +406,59 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         _settingsService.Save(settings);
     }
 
-    public void SavePoints(string filePath)
+    /// <summary>
+    /// Writes the displayed recording (with its current plot lines) into its own file: the one it was loaded from or
+    /// auto-saved to, or — when its auto-save failed — the file it should have been saved to. Never anywhere else,
+    /// so the recording stays next to its video. Throws if the file can't be written.
+    /// </summary>
+    public void SaveRecording()
     {
-        CreateRecording().Save(filePath);
-        _recordingFilePath = filePath;
+        if (IsRecording || _points.Count == 0)
+        {
+            throw new InvalidOperationException("There is no recording to save.");
+        }
+
+        var path = _recordingFilePath ?? _unsavedRecordingPath
+            ?? VideoCaptureService.CreateOutputPath(EnsureRecordingsFolder(), ".json");
+        CreateRecording().Save(path);
+        _recordingFilePath = path;
+        _unsavedRecordingPath = null;
+        AppLogger.WriteLine($"Recording saved: {path}");
+
+        // A journal kept because the auto-save had failed is redundant now.
+        if (_keptJournalPath is { } journal)
+        {
+            _keptJournalPath = null;
+            try
+            {
+                File.Delete(journal);
+            }
+            catch (Exception ex)
+            {
+                AppLogger.WriteLine($"Failed to delete the recording journal {journal}: {ex.Message}");
+            }
+        }
+
+        SetHasUnsavedChanges(false);
+    }
+
+    /// <summary>
+    /// For a recording being replaced on screen (load, Clean, a new recording): forgets its unsaved changes — the
+    /// View has asked first — and its failed auto-save; a journal kept for that stays and is recovered on the next start.
+    /// </summary>
+    private void ForgetUnsavedState()
+    {
+        _unsavedRecordingPath = null;
+        _keptJournalPath = null;
+        SetHasUnsavedChanges(false);
+    }
+
+    private void SetHasUnsavedChanges(bool value)
+    {
+        if (SetProperty(ref _hasUnsavedChanges, value, nameof(HasUnsavedChanges)))
+        {
+            OnPropertyChanged(nameof(StatusText), nameof(CanSave));
+        }
     }
 
     /// <summary>
@@ -289,10 +474,10 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             _recordingFilePath is null ? null : Path.GetFileName(_recordingFilePath));
 
     /// <summary>
-    /// Makes <paramref name="lines"/> the displayed recording's plot lines and writes them into its file, if it has
-    /// one; returns that file's path, or null when the recording isn't in a file yet (then it's saved with them).
+    /// Makes <paramref name="lines"/> the displayed recording's plot lines, on screen only: the recording is then
+    /// marked as changed, and <see cref="SaveRecording"/> writes them into its file.
     /// </summary>
-    public string? ApplyRecordingPlotLines(IReadOnlyList<PlotLineSettings> lines)
+    public void ApplyRecordingPlotLines(IReadOnlyList<PlotLineSettings> lines)
     {
         if (!CanEditRecordingPlotLines)
         {
@@ -302,14 +487,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         FlushDeferredSave();
         _recordingPlotLines = lines;
         RebuildPlotLines(ActivePlotLines);
-        if (_recordingFilePath is null)
-        {
-            return null;
-        }
-
-        CreateRecording().Save(_recordingFilePath);
-        AppLogger.WriteLine($"Recording plot lines saved: {_recordingFilePath}");
-        return _recordingFilePath;
+        SetHasUnsavedChanges(true);
     }
 
     /// <summary>Makes <paramref name="lines"/> the default plot lines in settings.json (keeping the other settings).</summary>
@@ -326,6 +504,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         _hasPositionData = _points.Any(point => point.Position is not null);
         _runwayTrack.Reset(recording.Runways ?? [], _points);
         _recordingFilePath = filePath;
+        ForgetUnsavedState();
         _recordingPlotLines = recording.PlotLines;
         RebuildPlotLines(ActivePlotLines);
         if (_hasPositionData)
@@ -335,6 +514,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         }
 
         SelectedPointIndex = null;
+        ResetView(followLatest: false);
 
         // A variable counts as present only if the header lists it AND some point actually has a value
         // for it (a simvar SimConnect didn't recognize is in the header but never delivered data).
@@ -357,14 +537,17 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         GraphInvalidated?.Invoke(this, EventArgs.Empty);
     }
 
-    public void SelectNearestPointByTime(double timeSeconds)
+    /// <summary>
+    /// Moves the cursor to the point nearest <paramref name="timeSeconds"/>. With <paramref name="keepVisible"/>
+    /// (video playback), the visible window pages forward/back so the cursor stays in view.
+    /// </summary>
+    public void SelectNearestPointByTime(double timeSeconds, bool keepVisible = false)
     {
-        SelectedPointIndex = _points.Count == 0
-            ? null
-            : _points
-                .Select((point, index) => (point, index))
-                .MinBy(item => Math.Abs(item.point.TimeSeconds - timeSeconds))
-                .index;
+        SelectedPointIndex = TimeWindow.NearestIndex(_points, timeSeconds);
+        if (keepVisible && SelectedPointIndex is int index)
+        {
+            KeepTimeVisible(_points[index].TimeSeconds);
+        }
 
         GraphInvalidated?.Invoke(this, EventArgs.Empty);
     }
@@ -403,6 +586,26 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     // Always stores the plot lines it's displayed with, so even an older file gets them once it's saved again.
     private Recording CreateRecording() =>
         new(_dataVariables ?? new Dictionary<string, string>(), [.. _points], _runwayTrack.Runways.Count > 0 ? [.. _runwayTrack.Runways] : null, [.. ActivePlotLines]);
+
+    /// <summary>Pages the visible window so <paramref name="timeSeconds"/> is in it, a little in from the left edge.</summary>
+    private void KeepTimeVisible(double timeSeconds)
+    {
+        var start = TimeWindow.PageToKeepVisible(_viewStartSeconds, ViewWindowSeconds, timeSeconds, AutoScrollTriggerFraction, AutoScrollLeadFraction);
+        if (start != _viewStartSeconds)
+        {
+            ScrollViewTo(start);
+        }
+    }
+
+    private void ResetView(bool followLatest)
+    {
+        _viewStartSeconds = 0;
+        _followLatest = followLatest;
+        NotifyViewChanged();
+    }
+
+    private void NotifyViewChanged() =>
+        OnPropertyChanged(nameof(DurationSeconds), nameof(ViewWindowSeconds), nameof(ViewScrollMaximum), nameof(ViewStartSeconds), nameof(CanScrollView), nameof(ViewRangeText));
 
     private void SetDataVariables(IReadOnlyDictionary<string, string>? variables)
     {
@@ -478,6 +681,9 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     private void SimConnectService_ConnectionStateChanged(object? sender, bool isConnected)
     {
         OnPropertyChanged(nameof(IsSimConnected), nameof(SimConnectStatusText));
+        // No frames arrive while disconnected, so the last frame before the disconnect must not be compared with
+        // the first one after it (e.g. in the air before a sim restart, on the ground after it).
+        _flightEdges.Reset();
         _timer.Interval = isConnected ? ConnectedTickInterval : DisconnectedTickInterval;
         if (isConnected && _settings.VideoRecordingEnabled)
         {
@@ -485,22 +691,158 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         }
     }
 
+    /// <summary>
+    /// One sim frame: drives auto-capture and touchdown detection, airport lookups, and — while recording — becomes
+    /// exactly one data point, stamped with the frame's receipt time on the video's clock.
+    /// </summary>
+    private void SimConnectService_FrameReceived(object? sender, SimFrame frame)
+    {
+        // Neither edge can fire on the first frame of a connection (the detector is reset on every connection change).
+        var edges = _flightEdges.Update(frame.Position.HeightAglFeet, frame.Position.OnGround, _settings.AutoStartHeightFeet);
+        var isTouchdownSim = edges.Touchdown;
+
+        if (AutoCaptureEnabled)
+        {
+            if (!IsRecording)
+            {
+                if (edges.DescendedThroughThreshold)
+                {
+                    if (_autoStartSuspensions > 0)
+                    {
+                        AppLogger.WriteLine("Auto capture didn't start a recording: auto-start is paused (a settings dialog is open, or a recording is starting or stopping).");
+                    }
+                    else
+                    {
+                        // Can't ask mid-approach: unsaved plot line changes of the displayed recording are saved
+                        // rather than lost.
+                        SaveUnsavedChangesBeforeAutoStart();
+                        StartRecording();
+                    }
+                }
+            }
+            else if (isTouchdownSim)
+            {
+                _groundContactTimeUtc ??= DateTime.UtcNow;
+            }
+        }
+
+        LookUpAirportsIfDue(frame.Position, isTouchdownSim);
+
+        if (IsRecording)
+        {
+            RecordFrame(frame, isTouchdownSim);
+        }
+
+        CheckAutoStop();
+    }
+
+    private void SaveUnsavedChangesBeforeAutoStart()
+    {
+        if (!HasUnsavedChanges)
+        {
+            return;
+        }
+
+        try
+        {
+            SaveRecording();
+            AppLogger.WriteLine("Auto capture: saved the displayed recording's unsaved plot line changes before starting.");
+        }
+        catch (Exception ex)
+        {
+            AppLogger.WriteLine($"Auto capture: couldn't save the displayed recording's plot line changes ({ex.Message}); they're lost.");
+        }
+    }
+
+    private void RecordFrame(SimFrame frame, bool isTouchdownSim)
+    {
+        if (frame.Timestamp < _startTimestamp)
+        {
+            return; // Received before the recording started (the frame that just auto-started it).
+        }
+
+        var elapsedSeconds = (double)(frame.Timestamp - _startTimestamp) / Stopwatch.Frequency;
+        var values = new Dictionary<string, double>(frame.Values, StringComparer.OrdinalIgnoreCase);
+        // Read at the frame's arrival, so stick and sim values of a point belong together.
+        _joystickInput.ReadAxes(_recordedJoystickAxes, values);
+
+        // TouchdownSim is always recorded, independent of which variables the plot lines use; so is the
+        // position when the runway situation is enabled.
+        var recordedPosition = _settings.RecordRunwaySituation ? frame.Position : null;
+        var point = new DataPoint(elapsedSeconds, RecordedValues.From(_valueLayout, values), isTouchdownSim, recordedPosition);
+        _points.Add(point);
+        _journal?.Append(point);
+        _hasPositionData |= recordedPosition is not null;
+        if (recordedPosition is null || !AddNearbyRunwaysIfDue(recordedPosition))
+        {
+            _runwayTrack.Append(point);
+        }
+
+        LogRunwayTrackingChange();
+        _graphDirty = true;
+    }
+
+    private void CheckAutoStop()
+    {
+        if (AutoCaptureEnabled && IsRecording && _groundContactTimeUtc is not null
+            && DateTime.UtcNow - _groundContactTimeUtc.Value >= TimeSpan.FromSeconds(_settings.AutoStopDelayAfterTouchdownSeconds))
+        {
+            StopRecording();
+        }
+    }
+
+    /// <summary>
+    /// Marks a recording start/stop in progress until disposed. Both block the UI thread for a moment (starting and
+    /// finalizing video capture), and a blocking wait there can pump window messages, so frames — and clicks — can be
+    /// handled in the middle of one. Meanwhile auto-start is paused and the Start/Stop button is ignored, so no start
+    /// or stop can run nested inside another (a start inside a stop would wipe the recording being saved).
+    /// </summary>
+    private IDisposable BeginRecordingTransition()
+    {
+        _recordingTransition = true;
+        var suspension = SuspendAutoStart();
+        return new TransitionEnd(this, suspension);
+    }
+
+    private sealed class TransitionEnd(MainViewModel owner, IDisposable suspension) : IDisposable
+    {
+        public void Dispose()
+        {
+            owner._recordingTransition = false;
+            suspension.Dispose();
+        }
+    }
+
     private void StartRecording()
     {
+        using var transition = BeginRecordingTransition();
         FlushDeferredSave();
+        // The previous recording's video doesn't belong to this one (playing or scrubbing it would drive the cursor
+        // over the live data); this recording's video is opened when it stops.
+        SetIsVideoPlaying(false);
+        SetVideoSource(null);
+        // No frame may be recorded until the real start time is set at the end: starting video capture blocks this
+        // thread, and a blocking wait on the UI thread can pump window messages — including SimConnect's — so frames
+        // can be handled while this method is still running. RecordFrame skips frames stamped before the start.
+        _startTimestamp = long.MaxValue;
         IsRecording = true;
         _points.Clear();
         _runwayTrack.Clear();
         _hasPositionData = false;
+        _knownRunwayCountAtLastCheck = -1;
         SelectedPointIndex = null;
         _groundContactTimeUtc = null;
         // The recording takes a copy of the default plot lines (stored in its file); later edits of the defaults
         // don't change how it's displayed.
         _recordingPlotLines = _settings.PlotLines;
         _recordingFilePath = null;
+        ForgetUnsavedState();
         RebuildPlotLines(ActivePlotLines);
         EnsureJoystickForRecording();
-        SetDataVariables(GetLiveRecordingVariables());
+        var variables = GetLiveRecordingVariables();
+        SetDataVariables(variables);
+        _valueLayout = new RecordedValueLayout(variables.Keys);
+        ResetView(followLatest: true);
         var recordingsFolder = EnsureRecordingsFolder();
         StartVideoCapture(recordingsFolder);
         // The data JSON is auto-saved on stop: as a sidecar next to the .mp4 when video is being
@@ -508,6 +850,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         _recordingDataPath = _videoOutputPath is not null
             ? Path.ChangeExtension(_videoOutputPath, ".json")
             : VideoCaptureService.CreateOutputPath(recordingsFolder, ".json");
+        _journal = RecordingJournalWriter.TryStart(_recordingDataPath, variables, _recordingPlotLines);
         _startTimestamp = Stopwatch.GetTimestamp();
         OnPropertyChanged(nameof(CanSave), nameof(CanEditRecordingPlotLines));
         GraphInvalidated?.Invoke(this, EventArgs.Empty);
@@ -515,10 +858,14 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     private void StopRecording()
     {
+        using var transition = BeginRecordingTransition();
         IsRecording = false;
         // Disarm the auto-stop timer; otherwise it stays expired and StopRecording() re-runs on every idle tick.
         _groundContactTimeUtc = null;
+        var recordedPoints = _points.Count;
         StopVideoCapture();
+        _graphDirty = false;
+        NotifyViewChanged();
         OnPropertyChanged(nameof(CanSave), nameof(CanEditRecordingPlotLines));
         GraphInvalidated?.Invoke(this, EventArgs.Empty);
 
@@ -535,6 +882,17 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             {
                 SaveRecordingFile(_recordingDataPath);
             }
+        }
+        else
+        {
+            // Nothing recorded: nothing to recover either. But if points were recorded and are gone now, keep the
+            // journal: it's the only copy left (recovered on the next start).
+            if (recordedPoints > 0)
+            {
+                AppLogger.WriteLine($"Recording stopped with {recordedPoints} point(s) recorded but none left to save; keeping its journal for recovery.");
+            }
+
+            CompleteJournal(saved: recordedPoints == 0);
         }
 
         _recordingDataPath = null;
@@ -556,19 +914,48 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     }
 
     /// <summary>
-    /// Adds runways the sim has delivered near <paramref name="sample"/> to the track (reassigning every point if any
-    /// was new); true if it did. New runways keep arriving asynchronously after the airport lookups.
+    /// Closes the live recording's journal: deleted once the recording is safely saved, otherwise kept so the next
+    /// start recovers it.
     /// </summary>
-    private bool AddNearbyRunways(PositionSample sample)
+    private void CompleteJournal(bool saved)
     {
-        var previous = _runwayTrack.Runways.ToList();
-        if (!_runwayTrack.AddNearbyRunways(_simConnectService.KnownRunways, sample, _points))
+        _journal?.Complete(delete: saved);
+        _journal = null;
+    }
+
+    /// <summary>
+    /// Adds runways the sim has delivered near <paramref name="sample"/> to the track (reassigning every point if any
+    /// was new); true if it did. New runways keep arriving asynchronously after the airport lookups, so this runs
+    /// when new ones arrived or once per <see cref="NearbyRunwayCheckInterval"/>, not on every frame.
+    /// </summary>
+    private bool AddNearbyRunwaysIfDue(PositionSample sample)
+    {
+        var knownCount = _simConnectService.KnownRunways.Count;
+        if (knownCount == _knownRunwayCountAtLastCheck && Stopwatch.GetElapsedTime(_lastNearbyRunwayCheckTimestamp) < NearbyRunwayCheckInterval)
         {
             return false;
         }
 
-        var added = _runwayTrack.Runways.Except(previous).Select(runway => $"{runway.AirportIcao} {runway.PrimaryDesignator}/{runway.SecondaryDesignator}");
-        AppLogger.WriteLine($"Recording runways updated: added {string.Join(", ", added)}; now {_runwayTrack.Runways.Count} runway(s), points reassigned.");
+        _knownRunwayCountAtLastCheck = knownCount;
+        _lastNearbyRunwayCheckTimestamp = Stopwatch.GetTimestamp();
+        return AddNearbyRunways(sample);
+    }
+
+    /// <summary>Adds the known runways near <paramref name="sample"/> to the track (and the journal); true if any was new.</summary>
+    private bool AddNearbyRunways(PositionSample sample)
+    {
+        var added = _runwayTrack.AddNearbyRunways(_simConnectService.KnownRunways, sample, _points);
+        if (added.Count == 0)
+        {
+            return false;
+        }
+
+        foreach (var runway in added)
+        {
+            _journal?.Append(runway);
+        }
+
+        AppLogger.WriteLine($"Recording runways updated: added {string.Join(", ", added.Select(runway => $"{runway.AirportIcao} {runway.PrimaryDesignator}/{runway.SecondaryDesignator}"))}; now {_runwayTrack.Runways.Count} runway(s), points reassigned.");
         return true;
     }
 
@@ -615,11 +1002,11 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     /// While low enough, asks the sim for nearby airports every 30 s or after moving a few km — but not once the
     /// threshold is crossed or the aircraft touched down, until it climbs above the lookup height again (go-around).
     /// </summary>
-    private void LookUpAirportsIfDue(PositionSample? position, bool isTouchdownSim)
+    private void LookUpAirportsIfDue(PositionSample position, bool isTouchdownSim)
     {
-        var lowEnough = _settings.RecordRunwaySituation && _simConnectService.IsConnected && position is not null
+        var lowEnough = _settings.RecordRunwaySituation && _simConnectService.IsConnected
             && position.HeightAglFeet <= _settings.AirportLookupMaxHeightFeet;
-        if (position is not null && position.HeightAglFeet > _settings.AirportLookupMaxHeightFeet)
+        if (position.HeightAglFeet > _settings.AirportLookupMaxHeightFeet)
         {
             _airportLookupLanded = false;
         }
@@ -633,7 +1020,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         if (active != _airportLookupActive)
         {
             _airportLookupActive = active;
-            if (_settings.RecordRunwaySituation && position is not null && (active || !lowEnough))
+            if (_settings.RecordRunwaySituation && (active || !lowEnough))
             {
                 AppLogger.WriteLine(active
                     ? $"Runway search active: at {position.HeightAglFeet:0} ft AGL (lookups at or below {_settings.AirportLookupMaxHeightFeet:0} ft)."
@@ -641,7 +1028,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             }
         }
 
-        if (!active || position is null)
+        if (!active)
         {
             return;
         }
@@ -678,8 +1065,10 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         _runwayTrack.Clear();
         _hasPositionData = false;
         SelectedPointIndex = null;
+        ResetView(followLatest: false);
         _recordingPlotLines = null;
         _recordingFilePath = null;
+        ForgetUnsavedState();
         RebuildPlotLines(ActivePlotLines);
         SetDataVariables(null);
         SetVideoSource(null);
@@ -688,80 +1077,21 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         GraphInvalidated?.Invoke(this, EventArgs.Empty);
     }
 
+    /// <summary>
+    /// Periodic work: connection upkeep (and receiving, as a fallback to the window message), the auto-stop timer,
+    /// a stopped recording's deferred save, and redrawing what recorded frames changed — at most once per tick.
+    /// </summary>
     private void Tick(object? sender, EventArgs e)
     {
         _simConnectService.Pump();
-        // NaN/null until the sim has delivered a sample on the current connection, so the first sample after a
-        // (re)connect can never look like a descent through the start height or a touchdown.
-        var heightAboveGroundFeet = _simConnectService.HeightAboveGroundFeet;
-        var simOnGround = _simConnectService.SimOnGround;
+        CheckAutoStop();
 
-        var isTouchdownSim = _previousSimOnGround == false && simOnGround == true;
-        // Only redraw when the displayed data changed: a full redraw rebuilds every shape and re-evaluates
-        // every point, too expensive to repeat each 16ms tick while just viewing a recording next to the sim.
-        var dataChanged = false;
-
-        if (AutoCaptureEnabled)
-        {
-            if (!IsRecording)
-            {
-                if (!double.IsNaN(_previousHeightAboveGroundFeet) && _previousHeightAboveGroundFeet > _settings.AutoStartHeightFeet
-                    && heightAboveGroundFeet <= _settings.AutoStartHeightFeet)
-                {
-                    StartRecording();
-                    dataChanged = true;
-                }
-            }
-            else if (isTouchdownSim)
-            {
-                _groundContactTimeUtc ??= DateTime.UtcNow;
-            }
-
-            if (_groundContactTimeUtc is not null
-                && DateTime.UtcNow - _groundContactTimeUtc.Value >= TimeSpan.FromSeconds(_settings.AutoStopDelayAfterTouchdownSeconds))
-            {
-                StopRecording();
-                dataChanged = true;
-            }
-        }
-
-        var position = _simConnectService.LatestPosition;
-        LookUpAirportsIfDue(position, isTouchdownSim);
-
-        if (IsRecording)
-        {
-            var elapsedSeconds = Stopwatch.GetElapsedTime(_startTimestamp).TotalSeconds;
-            var values = _simConnectService.GetRecordedValuesSnapshot();
-            _joystickInput.ReadAxes(_recordedJoystickAxes, values);
-
-            // TouchdownSim is always recorded, independent of which variables the plot lines use; so is the
-            // position when the runway situation is enabled.
-            var recordedPosition = _settings.RecordRunwaySituation ? position : null;
-            var point = new DataPoint(elapsedSeconds, values, isTouchdownSim, recordedPosition);
-            _points.Add(point);
-            _hasPositionData |= recordedPosition is not null;
-            if (recordedPosition is null || !AddNearbyRunways(recordedPosition))
-            {
-                _runwayTrack.Append(point);
-            }
-
-            LogRunwayTrackingChange();
-
-            // Only a live recording is capped; a loaded recording is shown as is.
-            if (_points.Count > MaxPoints)
-            {
-                _points.RemoveAt(1);
-                _runwayTrack.RemoveAt(1);
-            }
-
-            dataChanged = true;
-        }
-        else if (_deferredSavePath is not null)
+        if (!IsRecording && _deferredSavePath is not null)
         {
             // Runway data arriving after the stop still belongs to the recording being saved.
-            if (_points.LastOrDefault(point => point.Position is not null)?.Position is { } lastPosition)
+            if (_points.LastOrDefault(point => point.Position is not null)?.Position is { } lastPosition && AddNearbyRunways(lastPosition))
             {
-                dataChanged |= AddNearbyRunways(lastPosition);
+                GraphInvalidated?.Invoke(this, EventArgs.Empty);
             }
 
             if (!_simConnectService.HasPendingRunwayRequests || DateTime.UtcNow >= _deferredSaveDeadlineUtc)
@@ -770,14 +1100,71 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             }
         }
 
-        _previousHeightAboveGroundFeet = heightAboveGroundFeet;
-        _previousSimOnGround = simOnGround;
-
-        if (dataChanged)
+        if (_graphDirty)
         {
+            _graphDirty = false;
+            if (_followLatest)
+            {
+                _viewStartSeconds = ViewScrollMaximum;
+            }
+
+            NotifyViewChanged();
             OnPropertyChanged(nameof(CanSave), nameof(CanEditRecordingPlotLines));
             GraphInvalidated?.Invoke(this, EventArgs.Empty);
         }
+    }
+
+    /// <summary>
+    /// Turns journals left behind by a crash (in the recordings folder or next to the executable) into recordings;
+    /// returns their paths. Runs at startup, before anything records.
+    /// </summary>
+    private List<string> RecoverJournals()
+    {
+        var recovered = new List<string>();
+        var folders = new[] { _settings.GetRecordingsFolder(), AppContext.BaseDirectory }
+            .Where(Directory.Exists)
+            .Select(folder => Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder)))
+            .Distinct(StringComparer.OrdinalIgnoreCase);
+        foreach (var folder in folders)
+        {
+            string[] journals;
+            try
+            {
+                journals = Directory.GetFiles(folder, "*" + RecordingJournal.Extension);
+            }
+            catch (Exception ex)
+            {
+                AppLogger.WriteLine($"Couldn't look for unfinished recordings in {folder}: {ex.Message}");
+                continue;
+            }
+
+            foreach (var journal in journals)
+            {
+                try
+                {
+                    if (RecordingJournal.Recover(journal) is { } path)
+                    {
+                        AppLogger.WriteLine($"Recovered an unfinished recording: {path}");
+                        recovered.Add(path);
+                    }
+                    else
+                    {
+                        AppLogger.WriteLine($"Removed a leftover recording journal with nothing to recover (no data points, or already saved): {journal}");
+                    }
+                }
+                catch (IOException ex) when (File.Exists(journal))
+                {
+                    // Typically still being written by another running instance of the app; left alone.
+                    AppLogger.WriteLine($"Skipped the recording journal {journal}, it's in use: {ex.Message}");
+                }
+                catch (Exception ex)
+                {
+                    AppLogger.WriteLine($"Failed to recover the unfinished recording {journal}: {ex.Message}");
+                }
+            }
+        }
+
+        return recovered;
     }
 
     /// <summary>
@@ -813,17 +1200,44 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         return variables;
     }
 
+    /// <summary>
+    /// The auto-save of a stopped recording. Its journal is closed first and deleted only after the save succeeded
+    /// (kept for recovery if it didn't): so if the delete fails, the leftover journal is older than the saved
+    /// recording, which is how recovery recognizes it as already saved.
+    /// </summary>
     private void SaveRecordingFile(string filePath)
     {
+        var journal = _journal;
+        _journal = null;
+        journal?.Complete(delete: false);
+
         try
         {
             CreateRecording().Save(filePath);
             _recordingFilePath = filePath;
-            AppLogger.WriteLine($"Recording data saved: {filePath}");
+            OnPropertyChanged(nameof(CanSave));
+            AppLogger.WriteLine($"Recording data saved: {filePath} ({_points.Count} points)");
         }
         catch (Exception ex)
         {
-            AppLogger.WriteLine($"Failed to save recording data: {ex.Message}");
+            AppLogger.WriteLine($"Failed to save recording data ({ex.Message}); Save retries it, and its journal is kept (recovered on the next start if it isn't saved).");
+            // Save (enabled because the recording isn't in a file) writes it here; the kept journal is deleted then.
+            _unsavedRecordingPath = filePath;
+            _keptJournalPath = journal?.Path;
+            OnPropertyChanged(nameof(CanSave));
+            return;
+        }
+
+        if (journal is not null)
+        {
+            try
+            {
+                File.Delete(journal.Path);
+            }
+            catch (Exception ex)
+            {
+                AppLogger.WriteLine($"Failed to delete the recording journal {journal.Path}: {ex.Message}");
+            }
         }
     }
 
@@ -859,7 +1273,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             return;
         }
 
-        var outputPath = _videoCaptureService.Start(recordingsFolder, 60);
+        var outputPath = _videoCaptureService.Start(recordingsFolder, VideoFramesPerSecond);
         if (outputPath is not null)
         {
             _videoOutputPath = outputPath;
@@ -889,7 +1303,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     /// <summary>
     /// Shifts the recorded times so t=0 is the video's first frame (the video's own t=0) rather than the moment
     /// recording started, which comes earlier by however long the first captured frame took to arrive. Points
-    /// from before the first frame have no video and are dropped.
+    /// from before the first frame have no video and are dropped. (The journal keeps the unshifted times; it's
+    /// only used if the app crashes, when the video isn't finalized either.)
     /// </summary>
     /// <param name="firstFrameTimestamp">The first frame's capture time on the Stopwatch (QPC) clock.</param>
     private void AlignToVideo(long firstFrameTimestamp)
@@ -900,14 +1315,18 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             return;
         }
 
-        var aligned = _points
-            .Select(point => point with { TimeSeconds = point.TimeSeconds - offsetSeconds })
-            .Where(point => point.TimeSeconds >= 0)
-            .ToList();
+        // A wrong timestamp could otherwise shift every point out of the recording.
+        if (VideoAlignment.Align(_points, offsetSeconds) is not { } aligned)
+        {
+            AppLogger.WriteLine($"Recording data NOT aligned to the video: implausible offset of {offsetSeconds * 1000:0} ms; keeping the data's own times.");
+            return;
+        }
+
         _points.Clear();
         _points.AddRange(aligned);
         _runwayTrack.Reset([.. _runwayTrack.Runways], _points);
         SelectedPointIndex = null;
+        ResetView(followLatest: false);
         AppLogger.WriteLine($"Recording data aligned to the video: shifted by {-offsetSeconds * 1000:0} ms.");
     }
 
@@ -921,7 +1340,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         try
         {
             SetVideoSource(new Uri(videoPath, UriKind.Absolute));
-            SelectNearestPointByTime(0);
+            SelectNearestPointByTime(0, keepVisible: true);
             SetIsVideoPlaying(false);
         }
         catch (Exception ex)
@@ -964,6 +1383,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         }
 
         FlushDeferredSave();
+        CompleteJournal(saved: false);
 
         _videoCaptureService.Dispose();
         _joystickInput.Dispose();

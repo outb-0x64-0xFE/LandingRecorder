@@ -127,6 +127,59 @@ public class ModelTests
     }
 
     [Fact]
+    public void NullsInAHandEditedSettingsFileAreRepaired()
+    {
+        var settings = JsonSerializer.Deserialize<AppSettings>("""{ "PlotLines": null, "SimProcessName": null }""")!.Normalized();
+        Assert.Equal(AppSettings.DefaultPlotLines.Count, settings.PlotLines.Count);
+        Assert.Equal(new AppSettings().SimProcessName, settings.SimProcessName);
+
+        settings = JsonSerializer.Deserialize<AppSettings>(
+            """{ "PlotLines": [ null, { "Name": null, "ShortName": null, "Color": null, "Variables": null, "Formula": null, "Unit": null } ] }""")!.Normalized();
+        var line = Assert.Single(settings.PlotLines);
+        Assert.Equal("", line.Name);
+        Assert.Equal("", line.ShortName);
+        Assert.Equal("#FFFFFF", line.Color);
+        Assert.Empty(line.Variables);
+        Assert.Equal("", line.Formula);
+        Assert.Equal("", line.Unit);
+        Assert.Empty(settings.GetRecordedSimVars());
+    }
+
+    [Theory]
+    [InlineData(-1, 1, true)]
+    [InlineData(1, 1, false)]
+    [InlineData(2, 1, false)]
+    [InlineData(double.NaN, 1, false)]
+    [InlineData(0, double.PositiveInfinity, false)]
+    public void PlotLineRangeValidity(double min, double max, bool valid)
+    {
+        Assert.Equal(valid, new PlotLineSettings { Min = min, Max = max }.HasValidRange);
+    }
+
+    [Fact]
+    public void LoadedRecordingPlotLinesAreRepairedToo()
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"recording-test-{Guid.NewGuid():N}.json");
+        try
+        {
+            File.WriteAllText(path, """
+                { "Variables": {}, "Points": [ { "TimeSeconds": 0, "Values": null } ],
+                  "PlotLines": [ null, { "Name": "Bad", "Variables": null, "Min": 5, "Max": 1 } ] }
+                """);
+
+            var recording = Recording.Load(path);
+            var line = Assert.Single(recording.PlotLines!);
+            Assert.Empty(line.Variables);
+            Assert.False(line.HasValidRange); // kept as is: shown as unavailable with the reason, not silently changed
+            Assert.Empty(recording.Points[0].Values);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
     public void RecordingsFolderDefaultsToExecutableFolder()
     {
         Assert.Null(new AppSettings().RecordingsFolder);

@@ -136,6 +136,17 @@ public sealed record AppSettings
         GetRecordedJoystickAxes().Select(axis => axis.Device).Distinct().ToList();
 
     /// <summary>
+    /// Repairs what a hand-edited settings.json may have nulled (a JSON null overrides the property initializers):
+    /// no plot lines falls back to the defaults, and each line gets non-null strings and lists. Then migrates a
+    /// legacy joystick name (<see cref="MigrateLegacyJoystick"/>).
+    /// </summary>
+    public AppSettings Normalized() => (this with
+    {
+        SimProcessName = SimProcessName ?? new AppSettings().SimProcessName,
+        PlotLines = PlotLines?.Where(line => line is not null).Select(line => line.Normalized()).ToList() ?? DefaultPlotLines,
+    }).MigrateLegacyJoystick();
+
+    /// <summary>
     /// Moves a legacy <see cref="JoystickName"/> onto every joystick variable that has no device of its own, so
     /// an old settings.json keeps recording the same device. Returns this instance when there's nothing to do.
     /// </summary>

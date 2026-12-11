@@ -1,22 +1,31 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using LandingRecorder.Models;
 using Microsoft.FlightSimulator.SimConnect;
 
 namespace LandingRecorder.Services;
 
+/// <summary>One sim frame: when it was received, where the aircraft was, and the recorded simvars' values then.</summary>
+/// <param name="Timestamp">Receipt time on the <see cref="Stopwatch"/> (QPC) clock, the clock video frames are stamped with.</param>
+public sealed record SimFrame(long Timestamp, PositionSample Position, IReadOnlyDictionary<string, double> Values);
+
 /// <summary>
 /// Owns the SimConnect connection and its connect/retry policy (retries every 5s on failure).
 ///
-/// Two kinds of data are requested every visual frame:
-/// - A fixed control definition (PLANE ALT ABOVE GROUND in feet, SIM ON GROUND) that's always monitored
-///   for auto-capture/touchdown logic, regardless of plot-line settings. Exposed as typed properties;
-///   it's not recorded unless a plot line also references those simvars.
+/// Data is requested every visual frame:
 /// - The configurable recorded variables (<see cref="SetRecordedVariables"/>), each registered as its own
 ///   single-FLOAT64 data definition. One definition per variable means an unrecognized simvar name only
 ///   loses that variable (SimConnect reports it via an exception, which is logged by name) instead of
-///   breaking the whole block. Latest values are exposed via <see cref="GetRecordedValuesSnapshot"/>.
-/// - A fixed position definition (lat/lon, true heading, ground velocity, wind, AGL, on-ground) for the runway
-///   view, exposed as <see cref="LatestPosition"/>.
+///   breaking the whole block.
+/// - A fixed position definition (lat/lon, true heading, ground velocity, wind, AGL, on-ground), always requested:
+///   it drives auto-capture/touchdown logic (<see cref="HeightAboveGroundFeet"/>/<see cref="SimOnGround"/>) and the
+///   runway view (<see cref="LatestPosition"/>), and it marks the end of each frame: it's registered after the simvar
+///   definitions (and re-registered after them whenever they change), so SimConnect, which sends a frame's data in
+///   request order, delivers it last; its arrival raises <see cref="FrameReceived"/> with that frame's values.
+///
+/// Messages are received when SimConnect posts <see cref="WindowMessageId"/> to the owner window
+/// (<see cref="ReceiveMessages"/>), so each frame is handled — and timestamped — as soon as it arrives; <see cref="Pump"/>
+/// also receives, as a fallback, and handles (re)connecting.
 ///
 /// Runway geometry comes from the facilities API: <see cref="RequestNearbyAirports"/> lists the airports the sim
 /// has loaded around the aircraft, and each one nearby that wasn't fetched before gets a facility-data request
@@ -24,20 +33,14 @@ namespace LandingRecorder.Services;
 /// </summary>
 public sealed class SimConnectService : IDisposable
 {
+    /// <summary>The window message SimConnect posts to the owner window when messages are waiting.</summary>
+    public const int WindowMessageId = 0x0402;
+
     // SimConnect's managed API takes IDs as Enum; these are cast from arbitrary uints for the dynamic definitions.
     private enum DataId : uint
     {
-        Control = 1,
-        Position = 2,
         AirportFacility = 3,
         AirportList = 4,
-    }
-
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    private struct ControlData
-    {
-        public double heightAboveGroundFeet;
-        public double simOnGround;
     }
 
     [StructLayout(LayoutKind.Sequential, Pack = 1)]
@@ -108,17 +111,25 @@ public sealed class SimConnectService : IDisposable
     private const double AirportSearchRadiusFeet = 15_000 / RunwayGeometry.MetersPerFoot;
     private const uint FirstFacilityRequestId = 1_000_000;
     private static readonly TimeSpan FacilityRequestTimeout = TimeSpan.FromSeconds(10);
+    // An airport whose runway request timed out this often isn't requested again this session.
+    private const int MaxFacilityTimeouts = 3;
+    // Only the most recent sent packets are remembered for naming the culprit of a SimConnect exception.
+    private const int MaxRememberedPackets = 500;
 
     private const uint FirstDynamicId = 100;
     private static readonly TimeSpan RetryDelay = TimeSpan.FromSeconds(5);
 
     private readonly Dictionary<uint, string> _definitionNames = [];
     private readonly Dictionary<uint, string> _sentPacketDescriptions = [];
+    private readonly Queue<uint> _sentPacketOrder = new();
     private readonly Dictionary<string, double> _latestValues = new(StringComparer.OrdinalIgnoreCase);
     private IReadOnlyList<PlotVariable> _recordedVariables = [];
     private uint _nextDynamicId = FirstDynamicId;
+    // The position definition's (and request's) current ID; a fresh one each time it's re-registered, see the class remarks.
+    private uint? _positionDefineId;
     private readonly Dictionary<uint, PendingAirport> _pendingAirports = [];
     private readonly HashSet<string> _requestedAirports = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, int> _facilityTimeouts = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<RunwayInfo> _knownRunways = [];
     private uint _nextFacilityRequestId = FirstFacilityRequestId;
     private IntPtr _ownerWindowHandle;
@@ -128,6 +139,8 @@ public sealed class SimConnectService : IDisposable
     // retry streak logs "initializing"/"failed", so a sim that isn't running doesn't spam app.log every 5s.
     private int _failedConnectAttempts;
     private bool _quitReceived;
+    // Set while ReceiveMessage is dispatching, see ReceiveMessages.
+    private bool _receiving;
 
     public bool IsConnected { get; private set; }
 
@@ -147,6 +160,9 @@ public sealed class SimConnectService : IDisposable
     public bool HasPendingRunwayRequests => _pendingAirports.Count > 0;
 
     public event EventHandler<bool>? ConnectionStateChanged;
+
+    /// <summary>Raised once per sim frame, on the thread receiving messages (the UI thread), when the frame is complete.</summary>
+    public event EventHandler<SimFrame>? FrameReceived;
 
     public void Connect(IntPtr ownerWindowHandle)
     {
@@ -170,6 +186,7 @@ public sealed class SimConnectService : IDisposable
         {
             ClearDynamicDefinitions();
             RegisterDynamicDefinitions();
+            RegisterPositionDefinition();
         }
         catch (Exception ex)
         {
@@ -177,9 +194,6 @@ public sealed class SimConnectService : IDisposable
             Disconnect();
         }
     }
-
-    /// <summary>Latest value of each recorded simvar that has delivered data since (re)registration.</summary>
-    public Dictionary<string, double> GetRecordedValuesSnapshot() => new(_latestValues, StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
     /// Asks the sim for the airports it has loaded around the aircraft; those within
@@ -205,32 +219,54 @@ public sealed class SimConnectService : IDisposable
         }
     }
 
+    /// <summary>Periodic housekeeping: (re)connects when due, drops stale facility requests, and receives as a fallback.</summary>
     public void Pump()
     {
         if (IsConnected)
         {
             DropStaleFacilityRequests();
-            try
-            {
-                _simConnect?.ReceiveMessage();
-            }
-            catch (Exception ex)
-            {
-                AppLogger.WriteLine($"SimConnect receive failed: {ex.Message}");
-                Disconnect();
-                return;
-            }
-
-            // Disconnected here rather than in the callback, which runs inside ReceiveMessage.
-            if (_quitReceived)
-            {
-                AppLogger.WriteLine("Simulator closed the SimConnect connection.");
-                Disconnect();
-            }
+            ReceiveMessages();
         }
         else if (DateTime.UtcNow >= _nextRetryUtc)
         {
             TryConnect();
+        }
+    }
+
+    /// <summary>
+    /// Dispatches the waiting SimConnect messages (call on <see cref="WindowMessageId"/>). Not re-entrant: a frame
+    /// handler can block the UI thread (e.g. starting video capture), and a blocking wait there may pump window
+    /// messages, so this can be called again from inside a dispatch; that nested call is skipped (SimConnect posts its
+    /// message again while data is waiting, and the timer's Pump receives anyway).
+    /// </summary>
+    public void ReceiveMessages()
+    {
+        if (!IsConnected || _receiving)
+        {
+            return;
+        }
+
+        _receiving = true;
+        try
+        {
+            _simConnect?.ReceiveMessage();
+        }
+        catch (Exception ex)
+        {
+            AppLogger.WriteLine($"SimConnect receive failed: {ex.Message}");
+            Disconnect();
+            return;
+        }
+        finally
+        {
+            _receiving = false;
+        }
+
+        // Disconnected here rather than in the callback, which runs inside ReceiveMessage.
+        if (_quitReceived)
+        {
+            AppLogger.WriteLine("Simulator closed the SimConnect connection.");
+            Disconnect();
         }
     }
 
@@ -243,7 +279,7 @@ public sealed class SimConnectService : IDisposable
                 AppLogger.WriteLine("SimConnect initializing...");
             }
 
-            _simConnect = new SimConnect("LandingRecorder", _ownerWindowHandle, 0x402, null, 0);
+            _simConnect = new SimConnect("LandingRecorder", _ownerWindowHandle, WindowMessageId, null, 0);
             _simConnect.OnRecvQuit += (_, _) => _quitReceived = true;
             _simConnect.OnRecvSimobjectData += OnRecvSimobjectData;
             _simConnect.OnRecvException += OnRecvException;
@@ -251,26 +287,9 @@ public sealed class SimConnectService : IDisposable
             _simConnect.OnRecvFacilityData += OnRecvFacilityData;
             _simConnect.OnRecvFacilityDataEnd += OnRecvFacilityDataEnd;
 
-            AddDatum(DataId.Control, "PLANE ALT ABOVE GROUND", "feet");
-            AddDatum(DataId.Control, "SIM ON GROUND", "Bool");
-            _simConnect.RegisterDataDefineStruct<ControlData>(DataId.Control);
-            _simConnect.RequestDataOnSimObject(DataId.Control, DataId.Control, SimConnect.SIMCONNECT_OBJECT_ID_USER, SIMCONNECT_PERIOD.VISUAL_FRAME, SIMCONNECT_DATA_REQUEST_FLAG.DEFAULT, 0, 0, 0);
-
-            AddDatum(DataId.Position, "PLANE LATITUDE", "degrees");
-            AddDatum(DataId.Position, "PLANE LONGITUDE", "degrees");
-            AddDatum(DataId.Position, "PLANE HEADING DEGREES TRUE", "degrees");
-            AddDatum(DataId.Position, "VELOCITY WORLD Z", "feet per second");
-            AddDatum(DataId.Position, "VELOCITY WORLD X", "feet per second");
-            AddDatum(DataId.Position, "AMBIENT WIND DIRECTION", "degrees");
-            AddDatum(DataId.Position, "AMBIENT WIND VELOCITY", "knots");
-            AddDatum(DataId.Position, "PLANE ALT ABOVE GROUND", "feet");
-            AddDatum(DataId.Position, "SIM ON GROUND", "Bool");
-            _simConnect.RegisterDataDefineStruct<PositionData>(DataId.Position);
-            _simConnect.RequestDataOnSimObject(DataId.Position, DataId.Position, SimConnect.SIMCONNECT_OBJECT_ID_USER, SIMCONNECT_PERIOD.VISUAL_FRAME, SIMCONNECT_DATA_REQUEST_FLAG.DEFAULT, 0, 0, 0);
-
             RegisterFacilityDefinition();
-
             RegisterDynamicDefinitions();
+            RegisterPositionDefinition();
 
             AppLogger.WriteLine(_failedConnectAttempts == 0
                 ? "SimConnect initialized successfully."
@@ -289,6 +308,35 @@ public sealed class SimConnectService : IDisposable
             SetConnected(false);
             _nextRetryUtc = DateTime.UtcNow.Add(RetryDelay);
         }
+    }
+
+    /// <summary>
+    /// (Re)registers the position definition and request under a fresh ID, after the simvar requests, so it's the
+    /// last request and therefore the last data of each frame (see the class remarks).
+    /// </summary>
+    private void RegisterPositionDefinition()
+    {
+        var simConnect = _simConnect!;
+        if (_positionDefineId is uint previous)
+        {
+            simConnect.RequestDataOnSimObject((DataId)previous, (DataId)previous, SimConnect.SIMCONNECT_OBJECT_ID_USER, SIMCONNECT_PERIOD.NEVER, SIMCONNECT_DATA_REQUEST_FLAG.DEFAULT, 0, 0, 0);
+            simConnect.ClearDataDefinition((DataId)previous);
+        }
+
+        var defineId = (DataId)_nextDynamicId;
+        _positionDefineId = _nextDynamicId++;
+        AddDatum(defineId, "PLANE LATITUDE", "degrees");
+        AddDatum(defineId, "PLANE LONGITUDE", "degrees");
+        AddDatum(defineId, "PLANE HEADING DEGREES TRUE", "degrees");
+        AddDatum(defineId, "VELOCITY WORLD Z", "feet per second");
+        AddDatum(defineId, "VELOCITY WORLD X", "feet per second");
+        AddDatum(defineId, "AMBIENT WIND DIRECTION", "degrees");
+        AddDatum(defineId, "AMBIENT WIND VELOCITY", "knots");
+        AddDatum(defineId, "PLANE ALT ABOVE GROUND", "feet");
+        AddDatum(defineId, "SIM ON GROUND", "Bool");
+        simConnect.RegisterDataDefineStruct<PositionData>(defineId);
+        simConnect.RequestDataOnSimObject(defineId, defineId, SimConnect.SIMCONNECT_OBJECT_ID_USER, SIMCONNECT_PERIOD.VISUAL_FRAME, SIMCONNECT_DATA_REQUEST_FLAG.DEFAULT, 0, 0, 0);
+        RememberLastPacket("position request");
     }
 
     /// <summary>
@@ -403,17 +451,31 @@ public sealed class SimConnectService : IDisposable
 
         _knownRunways.AddRange(runways);
         if (runways.Count > 0)
+        {
             AppLogger.WriteLine($"Airport {airport.Icao} runways: {string.Join(", ", runways.Select(r => $"{r.PrimaryDesignator}/{r.SecondaryDesignator} {r.LengthFeet:0}x{r.WidthFeet:0} ft hdg {r.HeadingTrue:0.0}T thr {r.PrimaryDisplacedThresholdFeet:0}/{r.SecondaryDisplacedThresholdFeet:0} ft"))}");
+        }
     }
 
-    /// <summary>Forgets requests that never completed, so they don't hold up a save and can be retried.</summary>
+    /// <summary>
+    /// Forgets requests that never completed, so they don't hold up a save and can be retried — up to
+    /// <see cref="MaxFacilityTimeouts"/> times per airport, after which it isn't requested again this session.
+    /// </summary>
     private void DropStaleFacilityRequests()
     {
         foreach (var (requestId, airport) in _pendingAirports.Where(pair => DateTime.UtcNow - pair.Value.RequestedUtc > FacilityRequestTimeout).ToList())
         {
-            AppLogger.WriteLine($"Runway request for {airport.Icao} timed out.");
             _pendingAirports.Remove(requestId);
-            _requestedAirports.Remove(airport.Icao);
+            var timeouts = _facilityTimeouts[airport.Icao] = _facilityTimeouts.GetValueOrDefault(airport.Icao) + 1;
+            if (timeouts < MaxFacilityTimeouts)
+            {
+                AppLogger.WriteLine($"Runway request for {airport.Icao} timed out (will be retried).");
+                _requestedAirports.Remove(airport.Icao);
+            }
+            else
+            {
+                // Left in _requestedAirports, so it isn't requested again.
+                AppLogger.WriteLine($"Runway request for {airport.Icao} timed out {timeouts} times; not requesting it again this session.");
+            }
         }
     }
 
@@ -457,13 +519,28 @@ public sealed class SimConnectService : IDisposable
         RememberLastPacket($"'{name}' [{units}]");
     }
 
-    /// <summary>Records what the last sent packet was, so a later SimConnect exception can name the culprit.</summary>
+    /// <summary>
+    /// Records what the last sent packet was, so a later SimConnect exception can name the culprit. Only the
+    /// most recent <see cref="MaxRememberedPackets"/> are kept; exceptions refer to recent packets anyway.
+    /// </summary>
     private void RememberLastPacket(string description)
     {
         try
         {
             var sendId = _simConnect!.GetLastSentPacketID();
-            _sentPacketDescriptions[sendId] = description;
+            if (_sentPacketDescriptions.TryAdd(sendId, description))
+            {
+                _sentPacketOrder.Enqueue(sendId);
+            }
+            else
+            {
+                _sentPacketDescriptions[sendId] = description;
+            }
+
+            while (_sentPacketOrder.Count > MaxRememberedPackets)
+            {
+                _sentPacketDescriptions.Remove(_sentPacketOrder.Dequeue());
+            }
         }
         catch
         {
@@ -526,8 +603,10 @@ public sealed class SimConnectService : IDisposable
         HeightAboveGroundFeet = double.NaN;
         SimOnGround = null;
         LatestPosition = null;
+        _positionDefineId = null;
         _definitionNames.Clear();
         _sentPacketDescriptions.Clear();
+        _sentPacketOrder.Clear();
         _latestValues.Clear();
     }
 
@@ -538,16 +617,12 @@ public sealed class SimConnectService : IDisposable
             return;
         }
 
-        if (data.dwDefineID == (uint)DataId.Control)
+        if (data.dwDefineID == _positionDefineId)
         {
-            var control = (ControlData)data.dwData[0];
-            HeightAboveGroundFeet = control.heightAboveGroundFeet;
-            SimOnGround = control.simOnGround != 0;
-        }
-        else if (data.dwDefineID == (uint)DataId.Position)
-        {
+            // Stamped first thing, as close to its arrival as possible.
+            var timestamp = Stopwatch.GetTimestamp();
             var position = (PositionData)data.dwData[0];
-            LatestPosition = new PositionSample(
+            var sample = new PositionSample(
                 position.latitude,
                 position.longitude,
                 position.headingTrue,
@@ -557,6 +632,12 @@ public sealed class SimConnectService : IDisposable
                 position.windSpeedKnots,
                 position.heightAboveGroundFeet,
                 position.simOnGround != 0);
+            LatestPosition = sample;
+            HeightAboveGroundFeet = sample.HeightAglFeet;
+            SimOnGround = sample.OnGround;
+
+            // The position is the last data of a frame, so the simvars' latest values are this frame's.
+            FrameReceived?.Invoke(this, new SimFrame(timestamp, sample, new Dictionary<string, double>(_latestValues, StringComparer.OrdinalIgnoreCase)));
         }
         else if (_definitionNames.TryGetValue(data.dwDefineID, out var name))
         {

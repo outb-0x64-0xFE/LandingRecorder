@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.IO;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -7,7 +8,6 @@ using System.Windows.Media;
 using System.Windows.Shapes;
 using System.Windows.Threading;
 using Microsoft.Win32;
-using LandingRecorder.Models;
 using LandingRecorder.Services;
 using LandingRecorder.ViewModels;
 
@@ -15,7 +15,14 @@ namespace LandingRecorder;
 
 public partial class MainWindow : Window
 {
+    // Space around the plot area inside the graph canvas (axis labels, value labels).
+    private const double GraphMargin = 36.0;
+    private const double MinRunwayPanelHeight = 80;
+    private const double MaxRunwayPanelFraction = 0.6;
+
     private readonly MainViewModel _viewModel;
+    private readonly CanvasPainter _painter;
+    private readonly RunwayViewRenderer _runwayView;
     private readonly DispatcherTimer _videoTimer;
     // Scrubbing: MediaElement stalls (frame stops updating until Pause/Play) when flooded with a seek per
     // MouseMove, so drag positions are coalesced into _pendingSeek and applied at most once per _seekTimer tick.
@@ -44,6 +51,12 @@ public partial class MainWindow : Window
         InitializeComponent();
 
         _viewModel = new MainViewModel(new SimConnectService(), new JoystickInputService(), new VideoCaptureService(), new SettingsService());
+        _painter = new CanvasPainter(GraphCanvas);
+        _runwayView = new RunwayViewRenderer(_painter, _viewModel, (startY, height) =>
+        {
+            _runwayPanelDrag = (startY, height);
+            GraphCanvas.CaptureMouse();
+        });
         DataContext = _viewModel;
         _viewModel.GraphInvalidated += (_, _) => DrawGraph();
         _viewModel.PropertyChanged += ViewModel_PropertyChanged;
@@ -68,13 +81,35 @@ public partial class MainWindow : Window
         };
         _seekTimer.Tick += (_, _) => ApplyPendingSeek();
 
+        Closing += MainWindow_Closing;
         Closed += MainWindow_Closed;
     }
 
     private void Window_Loaded(object sender, RoutedEventArgs e)
     {
         var windowHandle = new WindowInteropHelper(this).EnsureHandle();
-        _viewModel.Initialize(windowHandle);
+        // SimConnect posts its message to this window as soon as data is waiting; receiving it right away (rather
+        // than on the next timer tick) is what lets each sim frame be stamped close to its arrival.
+        HwndSource.FromHwnd(windowHandle)?.AddHook(WindowProc);
+
+        var recovered = _viewModel.Initialize(windowHandle);
+        if (recovered.Count > 0)
+        {
+            MessageBox.Show(this,
+                $"The app stopped during a recording last time. The recorded data was recovered to:\n\n{string.Join("\n", recovered)}\n\nIts video may be incomplete or unplayable.",
+                "Recording recovered", MessageBoxButton.OK, MessageBoxImage.Information);
+        }
+    }
+
+    private IntPtr WindowProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        if (msg == MainViewModel.SimConnectWindowMessage)
+        {
+            _viewModel.ProcessSimConnectMessages();
+            handled = true;
+        }
+
+        return IntPtr.Zero;
     }
 
     private void ViewModel_PropertyChanged(object? sender, PropertyChangedEventArgs e)
@@ -88,7 +123,7 @@ public partial class MainWindow : Window
                         VideoPlayer.Position >= VideoPlayer.NaturalDuration.TimeSpan - TimeSpan.FromMilliseconds(200))
                     {
                         VideoPlayer.Position = TimeSpan.Zero;
-                        _viewModel.SelectNearestPointByTime(0);
+                        _viewModel.SelectNearestPointByTime(0, keepVisible: true);
                     }
                     VideoPlayer.Play();
                     _videoTimer.Start();
@@ -147,7 +182,16 @@ public partial class MainWindow : Window
             return;
         }
 
-        _viewModel.SelectNearestPointByTime(VideoPlayer.Position.TotalSeconds);
+        // keepVisible: the graph pages along with playback, so the cursor stays in view and easy to grab.
+        _viewModel.SelectNearestPointByTime(VideoPlayer.Position.TotalSeconds, keepVisible: true);
+    }
+
+    private void MainWindow_Closing(object? sender, CancelEventArgs e)
+    {
+        if (!ConfirmLeavingRecording())
+        {
+            e.Cancel = true;
+        }
     }
 
     private void MainWindow_Closed(object? sender, EventArgs e)
@@ -157,36 +201,75 @@ public partial class MainWindow : Window
         _viewModel.Dispose();
     }
 
-    private void SaveButton_Click(object sender, RoutedEventArgs e)
+    /// <summary>
+    /// Before the displayed recording is replaced (Load, Clean, a new recording) or the app closes: if its plot lines
+    /// were changed but not saved, asks whether to save them. False when the user cancels, or the save failed.
+    /// </summary>
+    private bool ConfirmLeavingRecording()
     {
-        var dialog = new SaveFileDialog
+        if (!_viewModel.HasUnsavedChanges)
         {
-            Filter = "JSON files (*.json)|*.json|All files (*.*)|*.*",
-            DefaultExt = "json",
-            FileName = "pitch-data.json",
-            InitialDirectory = _viewModel.RecordingsFolderForDialogs,
-            Title = "Save pitch data"
-        };
+            return true;
+        }
 
-        if (dialog.ShowDialog(this) != true)
+        var answer = MessageBox.Show(this,
+            "The plot lines of this recording were changed but not saved.\n\nSave them into the recording's file?",
+            "Unsaved changes", MessageBoxButton.YesNoCancel, MessageBoxImage.Question);
+        if (answer == MessageBoxResult.Cancel)
+        {
+            return false;
+        }
+
+        return answer == MessageBoxResult.No || TrySaveRecording();
+    }
+
+    private bool TrySaveRecording()
+    {
+        try
+        {
+            _viewModel.SaveRecording();
+            return true;
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, $"Failed to save the recording: {ex.Message}", "Save Error", MessageBoxButton.OK, MessageBoxImage.Error);
+            return false;
+        }
+    }
+
+    /// <summary>Saves the recording into its own file: no file dialog, so it always stays next to its video.</summary>
+    private void SaveButton_Click(object sender, RoutedEventArgs e) => TrySaveRecording();
+
+    private void RecordButton_Click(object sender, RoutedEventArgs e)
+    {
+        // Starting a recording replaces the displayed one; stopping doesn't need to ask.
+        if (!_viewModel.IsRecording && !ConfirmLeavingRecording())
         {
             return;
         }
 
-        try
+        _viewModel.ToggleRecordingCommand.Execute(null);
+    }
+
+    private void CleanButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (ConfirmLeavingRecording())
         {
-            _viewModel.SavePoints(dialog.FileName);
-        }
-        catch (Exception ex)
-        {
-            MessageBox.Show(this, $"Failed to save file: {ex.Message}", "Save Error", MessageBoxButton.OK, MessageBoxImage.Error);
+            _viewModel.ResetCommand.Execute(null);
         }
     }
 
     private void SettingsButton_Click(object sender, RoutedEventArgs e)
     {
         var settingsWindow = new SettingsWindow(_viewModel.CreateSettingsEditor()) { Owner = this };
-        if (settingsWindow.ShowDialog() != true || settingsWindow.DataContext is not SettingsViewModel editor)
+        bool? confirmed;
+        // No auto-started recording underneath the dialog: it would make OK fail.
+        using (_viewModel.SuspendAutoStart())
+        {
+            confirmed = settingsWindow.ShowDialog();
+        }
+
+        if (confirmed != true || settingsWindow.DataContext is not SettingsViewModel editor)
         {
             return;
         }
@@ -204,32 +287,41 @@ public partial class MainWindow : Window
     private void RecordingPlotLinesButton_Click(object sender, RoutedEventArgs e)
     {
         var window = new RecordingPlotLinesWindow(_viewModel.CreateRecordingPlotLinesEditor(), _viewModel.SaveDefaultPlotLines) { Owner = this };
-        if (window.ShowDialog() != true || window.DataContext is not RecordingPlotLinesViewModel editor)
+        bool? confirmed;
+        // No auto-started recording underneath the dialog: it would replace the recording being edited.
+        using (_viewModel.SuspendAutoStart())
+        {
+            confirmed = window.ShowDialog();
+        }
+
+        if (confirmed != true || window.DataContext is not RecordingPlotLinesViewModel editor)
         {
             return;
         }
 
         try
         {
-            if (_viewModel.ApplyRecordingPlotLines(editor.ToSettings()) is null)
-            {
-                MessageBox.Show(this, "The plot lines are applied. This recording isn't in a file yet; use Save to store it with them.",
-                    "Plot lines", MessageBoxButton.OK, MessageBoxImage.Information);
-            }
+            // Applied on screen only; Save writes them into the recording's file.
+            _viewModel.ApplyRecordingPlotLines(editor.ToSettings());
         }
         catch (Exception ex)
         {
-            MessageBox.Show(this, $"Failed to save the recording's plot lines: {ex.Message}", "Save Error", MessageBoxButton.OK, MessageBoxImage.Error);
+            MessageBox.Show(this, $"Failed to apply the recording's plot lines: {ex.Message}", "Plot lines", MessageBoxButton.OK, MessageBoxImage.Error);
         }
     }
 
     private void LoadButton_Click(object sender, RoutedEventArgs e)
     {
+        if (!ConfirmLeavingRecording())
+        {
+            return;
+        }
+
         var dialog = new OpenFileDialog
         {
             Filter = "JSON files (*.json)|*.json|All files (*.*)|*.*",
             DefaultExt = "json",
-            Title = "Load pitch data",
+            Title = "Load recording",
             InitialDirectory = _viewModel.RecordingsFolderForDialogs,
         };
 
@@ -255,6 +347,18 @@ public partial class MainWindow : Window
             _viewModel.ZoomPlotLine(line, e.Delta);
             e.Handled = true;
         }
+    }
+
+    /// <summary>Shift+wheel over the graph scrolls it in time, like the scrollbar below it (a notch = a tenth of the window).</summary>
+    private void GraphCanvas_MouseWheel(object sender, MouseWheelEventArgs e)
+    {
+        if (Keyboard.Modifiers != ModifierKeys.Shift || !_viewModel.CanScrollView)
+        {
+            return;
+        }
+
+        _viewModel.ScrollViewTo(_viewModel.ViewStartSeconds - e.Delta / 120.0 * _viewModel.ViewWindowSeconds / 10);
+        e.Handled = true;
     }
 
     private void GraphCanvas_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
@@ -574,18 +678,18 @@ public partial class MainWindow : Window
         e.Handled = true;
     }
 
+    /// <summary>Moves the cursor to the time under canvas X <paramref name="x"/> (within the visible window) and seeks the video there.</summary>
     private void UpdateGraphSelection(double x)
     {
-        const double margin = 36.0;
-        var plotWidth = GraphCanvas.ActualWidth - margin * 2;
-        if (plotWidth <= 0 || x < margin || x > GraphCanvas.ActualWidth - margin)
+        var plotWidth = GraphCanvas.ActualWidth - GraphMargin * 2;
+        if (plotWidth <= 0 || x < GraphMargin || x > GraphCanvas.ActualWidth - GraphMargin)
         {
             _viewModel.ClearSelection();
             return;
         }
 
-        var xAxisMax = Math.Max(1, _viewModel.Points.Max(point => point.TimeSeconds));
-        var selectedTime = Math.Clamp((x - margin) / plotWidth * xAxisMax, 0, xAxisMax);
+        var window = _viewModel.ViewWindowSeconds;
+        var selectedTime = _viewModel.ViewStartSeconds + Math.Clamp((x - GraphMargin) / plotWidth, 0, 1) * window;
         _viewModel.SelectNearestPointByTime(selectedTime);
 
         if (VideoPlayer.Source is not null)
@@ -598,6 +702,10 @@ public partial class MainWindow : Window
         }
     }
 
+    /// <summary>
+    /// Redraws the graph for the visible time window (at most <see cref="MainViewModel.MaxViewSeconds"/>, scrolled
+    /// by the scrollbar below it), so a redraw only touches the points of that window however long the data is.
+    /// </summary>
     private void DrawGraph()
     {
         var width = GraphCanvas.ActualWidth;
@@ -609,7 +717,7 @@ public partial class MainWindow : Window
 
         var points = _viewModel.Points;
 
-        GraphCanvas.Children.Clear();
+        _painter.Clear();
 
         // The runway view takes the bottom of the canvas; the graph (with its time axis) shrinks above it.
         var runwayPanelHeight = _viewModel.ShowRunwayView ? Math.Clamp(_runwayPanelHeight, MinRunwayPanelHeight, height * MaxRunwayPanelFraction) : 0;
@@ -617,41 +725,46 @@ public partial class MainWindow : Window
         height -= runwayPanelHeight;
         _runwayPanelTop = runwayPanelHeight > 0 ? height : double.PositiveInfinity;
 
-        var margin = 36.0;
+        var margin = GraphMargin;
         var plotWidth = width - margin * 2;
         var plotHeight = height - margin * 2;
         var halfHeight = plotHeight / 2;
         var zeroY = margin + halfHeight;
-        var xAxisMax = Math.Max(1, points.Count > 0 ? points.Max(point => point.TimeSeconds) : 1);
+        var viewStart = _viewModel.ViewStartSeconds;
+        var window = _viewModel.ViewWindowSeconds;
+        double TimeToX(double timeSeconds) => margin + (timeSeconds - viewStart) / window * plotWidth;
 
         const int horizontalGridlineDivisions = 4;
         for (var i = 1; i <= horizontalGridlineDivisions; i++)
         {
             var offset = (i / (double)horizontalGridlineDivisions) * halfHeight;
-            AddLine(margin, zeroY - offset, width - margin, zeroY - offset, Brushes.White, 0.10);
-            AddLine(margin, zeroY + offset, width - margin, zeroY + offset, Brushes.White, 0.10);
+            _painter.Line(margin, zeroY - offset, width - margin, zeroY - offset, Colors.White, 0.10);
+            _painter.Line(margin, zeroY + offset, width - margin, zeroY + offset, Colors.White, 0.10);
         }
 
-        AddLine(margin, zeroY, width - margin, zeroY, Brushes.Aqua, 0.35);
+        _painter.Line(margin, zeroY, width - margin, zeroY, Colors.Aqua, 0.35);
 
         for (var tick = 0; tick <= 5; tick++)
         {
             var x = margin + (tick / 5.0) * plotWidth;
-            AddLine(x, margin, x, height - margin, Brushes.White, 0.22);
-            AddText(x - 10, height - margin + 16, $"{xAxisMax * tick / 5.0:F1}s", 12);
+            _painter.Line(x, margin, x, height - margin, Colors.White, 0.22);
+            _painter.Text(x - 10, height - margin + 16, $"{viewStart + window * tick / 5.0:F1}s", 12);
         }
 
         // Above the runway view, sit on the tick-label row (the middle of it is free) instead of below it.
-        AddText(width / 2 - 20, runwayPanelHeight > 0 ? height - margin + 16 : height - 8, "Time", 12);
+        _painter.Text(width / 2 - 20, runwayPanelHeight > 0 ? height - margin + 16 : height - 8, "Time", 12);
+
+        var (first, count) = _viewModel.GetVisiblePointRange();
+        var visible = Enumerable.Range(first, count).Select(index => points[index]);
 
         if (_viewModel.TouchdownVisible)
         {
-            foreach (var point in points)
+            foreach (var point in visible)
             {
-                if (point.TouchdownSim)
+                if (point.TouchdownSim && point.TimeSeconds >= viewStart && point.TimeSeconds <= viewStart + window)
                 {
-                    var markerX = margin + (point.TimeSeconds / xAxisMax) * plotWidth;
-                    AddDashedLine(markerX, margin, markerX, height - margin, Brushes.Yellow);
+                    var markerX = TimeToX(point.TimeSeconds);
+                    _painter.DashedLine(markerX, margin, markerX, height - margin, Brushes.Yellow);
                 }
             }
         }
@@ -669,31 +782,47 @@ public partial class MainWindow : Window
         var lineHandles = new List<(PlotLineViewModel Line, Point Start, double StartValue)>();
         _graphPlotHeight = plotHeight;
 
-        if (points.Count > 1)
+        // The visible points include one just outside each edge (so lines run to the edges); clip to the plot area.
+        var plotClip = new RectangleGeometry(new Rect(margin, 0, Math.Max(0, plotWidth), height));
+        plotClip.Freeze();
+
+        if (count > 1)
         {
             foreach (var line in drawnLines)
             {
-                var polylinePoints = new PointCollection(points.Count);
+                var polylinePoints = new PointCollection(count);
                 double? startValue = null;
-                foreach (var point in points)
+                Point? startPoint = null;
+                foreach (var point in visible)
                 {
                     if (line.Evaluate(point) is double value)
                     {
-                        startValue ??= value;
-                        polylinePoints.Add(new Point(margin + (point.TimeSeconds / xAxisMax) * plotWidth, ToY(line, value)));
+                        var screenPoint = new Point(TimeToX(point.TimeSeconds), ToY(line, value));
+                        polylinePoints.Add(screenPoint);
+                        // The handle sits at the first value inside the window.
+                        if (startValue is null && point.TimeSeconds >= viewStart)
+                        {
+                            startValue = value;
+                            startPoint = screenPoint;
+                        }
                     }
                 }
 
                 if (polylinePoints.Count > 1)
                 {
                     polylinePoints.Freeze();
-                    GraphCanvas.Children.Add(new Polyline
+                    _painter.Add(new Polyline
                     {
-                        Stroke = CreateBrush(line.Color),
+                        Stroke = CanvasPainter.HexBrush(line.Color),
                         StrokeThickness = 2,
                         Points = polylinePoints,
+                        Clip = plotClip,
+                        IsHitTestVisible = false,
                     });
-                    lineHandles.Add((line, polylinePoints[0], startValue!.Value));
+                    if (startPoint is Point start && startValue is double value)
+                    {
+                        lineHandles.Add((line, start, value));
+                    }
                 }
             }
         }
@@ -704,337 +833,27 @@ public partial class MainWindow : Window
             AddLineHandle(line, start, startValue);
         }
 
-        if (_viewModel.SelectedPointIndex is int selectedIndex && selectedIndex < points.Count)
+        if (_viewModel.SelectedPointIndex is int selectedIndex && selectedIndex < points.Count
+            && points[selectedIndex].TimeSeconds >= viewStart && points[selectedIndex].TimeSeconds <= viewStart + window)
         {
             var selectedPoint = points[selectedIndex];
-            var selectedX = margin + (selectedPoint.TimeSeconds / xAxisMax) * plotWidth;
-            AddLine(selectedX, margin, selectedX, height - margin, Brushes.White, 0.9);
-            AddValueLabel(selectedX + 6, height - margin - 20, $"{selectedPoint.TimeSeconds:F2}s", Colors.White);
+            var selectedX = TimeToX(selectedPoint.TimeSeconds);
+            _painter.Line(selectedX, margin, selectedX, height - margin, Colors.White, 0.9);
+            _painter.ValueLabel(selectedX + 6, height - margin - 20, $"{selectedPoint.TimeSeconds:F2}s", Brushes.White);
 
             foreach (var line in drawnLines)
             {
                 if (line.Evaluate(selectedPoint) is double value)
                 {
-                    AddValueLabel(selectedX + 6, ToY(line, value) - 9, line.FormatValue(value), CreateBrush(line.Color).Color);
+                    _painter.ValueLabel(selectedX + 6, ToY(line, value) - 9, line.FormatValue(value), CanvasPainter.HexBrush(line.Color));
                 }
             }
         }
 
         if (runwayPanelHeight > 0)
         {
-            DrawRunwayView(new Rect(0, height, width, fullHeight - height), margin);
+            _runwayView.Draw(new Rect(0, height, width, fullHeight - height), margin);
         }
-    }
-
-    private const double MinRunwayPanelHeight = 80;
-    private const double MaxRunwayPanelFraction = 0.6;
-    // Lateral scale at zoom 1: the panel's half-height spans this many runway widths of cross-track distance.
-    private const double RunwayViewHalfWidths = 1.5;
-    // Aiming point bars as drawn: 150 ft long, between these fractions of the runway width from the centerline.
-    private const double AimingBarLengthFeet = 150;
-    private const double AimingBarInner = 0.12;
-    private const double AimingBarOuter = 0.32;
-
-    private static readonly SolidColorBrush RunwayPathBrush = Freeze(new SolidColorBrush(Color.FromRgb(0x4A, 0xD7, 0xFF)));
-    private static readonly SolidColorBrush TrackArrowBrush = Freeze(new SolidColorBrush(Color.FromRgb(0x65, 0xDC, 0x91)));
-    private static readonly SolidColorBrush WindArrowBrush = Freeze(new SolidColorBrush(Color.FromRgb(0xFF, 0xB3, 0x47)));
-    private static readonly Geometry AircraftGeometry = Geometry.Parse(
-        "M 12,0 L 8,-1.6 L 2,-1.6 L -2,-11 L -5,-11 L -3,-1.6 L -9,-1.6 L -11,-5 L -13,-5 L -12,0 L -13,5 L -11,5 L -9,1.6 L -3,1.6 L -5,11 L -2,11 L 2,1.6 L 8,1.6 Z");
-
-    private static T Freeze<T>(T freezable) where T : Freezable
-    {
-        freezable.Freeze();
-        return freezable;
-    }
-
-    /// <summary>
-    /// Top-down view of the runway the cursor point is about, landing direction left to right: runway outline,
-    /// centerline, threshold, aiming point bars, touchdown zone end, the aircraft's path over this runway end
-    /// (dotted airborne, solid on the ground, yellow ✕ at touchdowns) and the aircraft at the cursor with heading,
-    /// ground track and wind arrows. The path's cross-track scale is exaggerated (zoomable with the wheel); the
-    /// aircraft and arrows are drawn at true angles relative to the runway.
-    /// </summary>
-    private void DrawRunwayView(Rect area, double sideMargin)
-    {
-        var background = new Rectangle
-        {
-            Width = area.Width,
-            Height = area.Height,
-            Fill = new SolidColorBrush(Color.FromArgb(0xCC, 0x0B, 0x12, 0x20)),
-            ToolTip = "Runway view: scroll to zoom across the runway, right-click to reset, drag the top edge to resize",
-        };
-        Canvas.SetLeft(background, area.Left);
-        Canvas.SetTop(background, area.Top);
-        background.MouseLeftButtonDown += (_, e) => e.Handled = true; // Its X axis is distance, not time: no scrubbing.
-        background.MouseRightButtonDown += (_, e) =>
-        {
-            _viewModel.ResetRunwayViewZoom();
-            e.Handled = true;
-        };
-        background.MouseWheel += (_, e) =>
-        {
-            _viewModel.ZoomRunwayView(e.Delta);
-            e.Handled = true;
-        };
-        GraphCanvas.Children.Add(background);
-        AddLine(area.Left, area.Top, area.Right, area.Top, Brushes.White, 0.3);
-
-        const double labelBand = 18;
-        const double textBand = 22;
-        var left = area.Left + sideMargin;
-        var right = area.Right - sideMargin;
-        var top = area.Top + labelBand;
-        var bottom = area.Bottom - textBand;
-        var textY = area.Bottom - textBand + 3;
-
-        var situation = _viewModel.GetRunwaySituation();
-        if (situation is null || right - left < 50 || bottom - top < 20)
-        {
-            AddText(left, area.Top + area.Height / 2 - 18, "No runway near the cursor", 13);
-            if (_viewModel.GetCursorPosition() is { } position)
-            {
-                AddText(left, textY, FormatMotion(position, null), 12);
-            }
-
-            AddRunwayPanelResizeGrip(area);
-            return;
-        }
-
-        var end = situation.End;
-        var widthFeet = Math.Max(end.Runway.WidthFeet, 30);
-        var halfRangeFeet = widthFeet * RunwayViewHalfWidths / _viewModel.RunwayLateralZoom;
-        var centerY = (top + bottom) / 2;
-        var halfHeight = (bottom - top) / 2;
-        double X(double along) => left + (along - situation.ViewStartFeet) / (situation.ViewEndFeet - situation.ViewStartFeet) * (right - left);
-        double Y(double cross) => centerY + Math.Clamp(cross / halfRangeFeet, -1, 1) * halfHeight;
-
-        // Runway surface, with the displaced (non-landing) part darker.
-        var runwayLeft = X(end.RunwayStartFeet);
-        var runwayRight = X(end.RunwayEndFeet);
-        var runwayTop = Y(-widthFeet / 2);
-        var runwayBottom = Y(widthFeet / 2);
-        AddRectangle(runwayLeft, runwayTop, runwayRight, runwayBottom, Color.FromRgb(0x2A, 0x33, 0x44), Brushes.White);
-        if (end.RunwayStartFeet < 0)
-        {
-            AddRectangle(runwayLeft, runwayTop, X(0), runwayBottom, Color.FromRgb(0x1A, 0x20, 0x2C), null);
-        }
-
-        // Extended centerline before the runway, then the painted centerline.
-        AddDashedLine(X(situation.ViewStartFeet), centerY, runwayLeft, centerY, new SolidColorBrush(Color.FromArgb(0x50, 0xFF, 0xFF, 0xFF)));
-        AddDashedLine(X(0), centerY, runwayRight, centerY, new SolidColorBrush(Color.FromArgb(0xB0, 0xFF, 0xFF, 0xFF)));
-
-        // Threshold, aiming point bars, touchdown zone end.
-        GraphCanvas.Children.Add(new Line { X1 = X(0), Y1 = runwayTop, X2 = X(0), Y2 = runwayBottom, Stroke = Brushes.White, StrokeThickness = 3 });
-        var barLeft = X(situation.AimingPointFeet);
-        var barRight = Math.Max(X(situation.AimingPointFeet + AimingBarLengthFeet), barLeft + 3);
-        AddRectangle(barLeft, Y(-widthFeet * AimingBarOuter), barRight, Y(-widthFeet * AimingBarInner), Colors.White, null);
-        AddRectangle(barLeft, Y(widthFeet * AimingBarInner), barRight, Y(widthFeet * AimingBarOuter), Colors.White, null);
-        AddDashedLine(X(situation.TouchdownZoneEndFeet), runwayTop, X(situation.TouchdownZoneEndFeet), runwayBottom, Brushes.White);
-
-        var labelY = area.Top + 2;
-        AddText(X(0) + 3, labelY, $"THR {end.Designator}", 11);
-        AddText(barLeft + 3, labelY, "AIM", 11);
-        AddText(X(situation.TouchdownZoneEndFeet) + 3, labelY, "TDZ", 11);
-        AddText(runwayRight - 26, labelY, "END", 11);
-        AddText(area.Left + 6, labelY, end.Runway.AirportIcao, 11);
-
-        DrawRunwayPath(situation, X, Y, left, right);
-
-        // Aircraft at the cursor: a vertical guide, the glyph and its arrows, all at true angles.
-        var cursor = situation.Cursor;
-        var cursorX = Math.Clamp(X(situation.CursorAlong), left, right);
-        var cursorY = Y(situation.CursorCross);
-        AddLine(cursorX, top, cursorX, bottom, Brushes.White, 0.5);
-
-        if (cursor.WindSpeedKnots >= 0.5)
-        {
-            // Pointing the way the wind blows, ending just short of the aircraft.
-            var windAngle = RunwayGeometry.AngleDifference(cursor.WindDirectionTrue + 180, end.HeadingTrue);
-            var length = 12 + 36 * Math.Min(1, cursor.WindSpeedKnots / 30);
-            var (dx, dy) = Direction(windAngle);
-            AddArrow(cursorX - dx * (length + 14), cursorY - dy * (length + 14), cursorX - dx * 14, cursorY - dy * 14, WindArrowBrush);
-        }
-
-        AddArrowFrom(cursorX, cursorY, RunwayGeometry.AngleDifference(cursor.HeadingTrue, end.HeadingTrue), 42, Brushes.White);
-        if (cursor.GroundSpeedKnots >= 2)
-        {
-            AddArrowFrom(cursorX, cursorY, RunwayGeometry.AngleDifference(cursor.TrackTrue, end.HeadingTrue), 16 + 44 * Math.Min(1, cursor.GroundSpeedKnots / 160), TrackArrowBrush);
-        }
-
-        var aircraft = new System.Windows.Shapes.Path
-        {
-            Data = AircraftGeometry,
-            Fill = Brushes.White,
-            Stroke = new SolidColorBrush(Color.FromRgb(0x07, 0x11, 0x1F)),
-            StrokeThickness = 1,
-            RenderTransform = new TransformGroup
-            {
-                Children =
-                {
-                    new RotateTransform(RunwayGeometry.AngleDifference(cursor.HeadingTrue, end.HeadingTrue)),
-                    new TranslateTransform(cursorX, cursorY),
-                },
-            },
-            IsHitTestVisible = false,
-        };
-        GraphCanvas.Children.Add(aircraft);
-
-        var fromAim = situation.CursorAlong - situation.AimingPointFeet;
-        var edgeMarker = situation.CursorAlong < situation.ViewStartFeet ? "◀ " : situation.CursorAlong > situation.ViewEndFeet ? "▶ " : "";
-        AddValueLabel(Math.Min(cursorX + 8, right - 90), top, $"{edgeMarker}{fromAim:+0;-0;0} ft AIM", Colors.White);
-
-        AddText(left, textY, $"{end.Name}  ·  {fromAim:+0;-0;0} ft from AIM  ·  {FormatCross(situation.CursorCross)}  ·  {FormatMotion(cursor, end)}", 12);
-        AddRunwayPanelResizeGrip(area);
-    }
-
-    /// <summary>The aircraft's path over the runway end: dotted airborne, solid on the ground, ✕ at touchdowns.</summary>
-    private void DrawRunwayPath(RunwaySituation situation, Func<double, double> x, Func<double, double> y, double left, double right)
-    {
-        PointCollection? segment = null;
-        bool segmentOnGround = false;
-
-        void Flush()
-        {
-            if (segment is { Count: > 1 })
-            {
-                segment.Freeze();
-                GraphCanvas.Children.Add(new Polyline
-                {
-                    Points = segment,
-                    Stroke = RunwayPathBrush,
-                    StrokeThickness = segmentOnGround ? 2 : 1.5,
-                    StrokeDashArray = segmentOnGround ? null : new DoubleCollection { 2, 2 },
-                    IsHitTestVisible = false,
-                });
-            }
-
-            segment = null;
-        }
-
-        foreach (var point in situation.Path)
-        {
-            var px = x(point.Along);
-            if (px < left || px > right)
-            {
-                Flush();
-                continue;
-            }
-
-            var screenPoint = new Point(px, y(point.Cross));
-            if (segment is null || point.StartsSegment || point.OnGround != segmentOnGround)
-            {
-                // Keep the style change continuous: the new segment starts where the previous one ended.
-                var previousEnd = segment is { Count: > 0 } && !point.StartsSegment ? segment[^1] : (Point?)null;
-                Flush();
-                segment = [];
-                segmentOnGround = point.OnGround;
-                if (previousEnd is Point joint)
-                {
-                    segment.Add(joint);
-                }
-            }
-
-            segment.Add(screenPoint);
-        }
-
-        Flush();
-
-        if (_viewModel.TouchdownVisible)
-        {
-            foreach (var point in situation.Path.Where(point => point.Touchdown))
-            {
-                var px = x(point.Along);
-                var py = y(point.Cross);
-                if (px >= left && px <= right)
-                {
-                    GraphCanvas.Children.Add(new Line { X1 = px - 5, Y1 = py - 5, X2 = px + 5, Y2 = py + 5, Stroke = Brushes.Yellow, StrokeThickness = 2, IsHitTestVisible = false });
-                    GraphCanvas.Children.Add(new Line { X1 = px - 5, Y1 = py + 5, X2 = px + 5, Y2 = py - 5, Stroke = Brushes.Yellow, StrokeThickness = 2, IsHitTestVisible = false });
-                }
-            }
-        }
-    }
-
-    /// <summary>A thin strip over the panel's top edge: drag it to resize the panel (and with it the graph).</summary>
-    private void AddRunwayPanelResizeGrip(Rect area)
-    {
-        var grip = new Rectangle { Width = area.Width, Height = 8, Fill = Brushes.Transparent, Cursor = Cursors.SizeNS };
-        Canvas.SetLeft(grip, area.Left);
-        Canvas.SetTop(grip, area.Top - 4);
-        grip.MouseLeftButtonDown += (_, e) =>
-        {
-            _runwayPanelDrag = (e.GetPosition(GraphCanvas).Y, area.Height);
-            GraphCanvas.CaptureMouse();
-            e.Handled = true;
-        };
-        GraphCanvas.Children.Add(grip);
-    }
-
-    private static string FormatCross(double cross) =>
-        Math.Abs(cross) < 0.5 ? "on centerline" : $"{(cross > 0 ? "R" : "L")} {Math.Abs(cross):0} ft";
-
-    /// <summary>Heading, track, ground speed, AGL and wind; with a runway, the wind's cross/head components too.</summary>
-    private static string FormatMotion(PositionSample sample, RunwayEnd? end)
-    {
-        var text = $"HDG {sample.HeadingTrue:000}°T  ·  TRK {sample.TrackTrue:000}°T  ·  GS {sample.GroundSpeedKnots:0} kt  ·  AGL {sample.HeightAglFeet:0} ft  ·  Wind {sample.WindDirectionTrue:000}°T/{sample.WindSpeedKnots:0} kt";
-        if (end is null || sample.WindSpeedKnots < 0.5)
-        {
-            return text;
-        }
-
-        // Positive relative angle: wind from the right of the runway direction.
-        var relative = RunwayGeometry.AngleDifference(sample.WindDirectionTrue, end.HeadingTrue) * Math.PI / 180;
-        var crosswind = sample.WindSpeedKnots * Math.Sin(relative);
-        var headwind = sample.WindSpeedKnots * Math.Cos(relative);
-        return $"{text} (XW {Math.Abs(crosswind):0} {(crosswind >= 0 ? "R" : "L")}, {(headwind >= 0 ? "HW" : "TW")} {Math.Abs(headwind):0})";
-    }
-
-    /// <summary>Screen direction of an angle relative to the runway (0 = landing direction = right; positive = clockwise).</summary>
-    private static (double Dx, double Dy) Direction(double relativeDegrees)
-    {
-        var radians = relativeDegrees * Math.PI / 180;
-        return (Math.Cos(radians), Math.Sin(radians));
-    }
-
-    private void AddArrowFrom(double x, double y, double relativeDegrees, double length, Brush brush)
-    {
-        var (dx, dy) = Direction(relativeDegrees);
-        AddArrow(x, y, x + dx * length, y + dy * length, brush);
-    }
-
-    private void AddArrow(double x1, double y1, double x2, double y2, Brush brush)
-    {
-        GraphCanvas.Children.Add(new Line { X1 = x1, Y1 = y1, X2 = x2, Y2 = y2, Stroke = brush, StrokeThickness = 2, IsHitTestVisible = false });
-
-        var angle = Math.Atan2(y2 - y1, x2 - x1);
-        const double headLength = 7;
-        const double headSpread = 0.45;
-        GraphCanvas.Children.Add(new Polygon
-        {
-            Points =
-            [
-                new Point(x2, y2),
-                new Point(x2 - headLength * Math.Cos(angle - headSpread), y2 - headLength * Math.Sin(angle - headSpread)),
-                new Point(x2 - headLength * Math.Cos(angle + headSpread), y2 - headLength * Math.Sin(angle + headSpread)),
-            ],
-            Fill = brush,
-            IsHitTestVisible = false,
-        });
-    }
-
-    private void AddRectangle(double x1, double y1, double x2, double y2, Color fill, Brush? stroke)
-    {
-        var rectangle = new Rectangle
-        {
-            Width = Math.Max(0, Math.Abs(x2 - x1)),
-            Height = Math.Max(0, Math.Abs(y2 - y1)),
-            Fill = new SolidColorBrush(fill),
-            Stroke = stroke,
-            StrokeThickness = stroke is null ? 0 : 1,
-            IsHitTestVisible = false,
-        };
-        Canvas.SetLeft(rectangle, Math.Min(x1, x2));
-        Canvas.SetTop(rectangle, Math.Min(y1, y2));
-        GraphCanvas.Children.Add(rectangle);
     }
 
     /// <summary>
@@ -1052,7 +871,7 @@ public partial class MainWindow : Window
         {
             Width = size,
             Height = size,
-            Fill = CreateBrush(line.Color),
+            Fill = CanvasPainter.HexBrush(line.Color),
             Stroke = Brushes.White,
             StrokeThickness = _lineDrag?.Line == line ? 2 : 1,
             Cursor = Cursors.SizeNS,
@@ -1081,7 +900,7 @@ public partial class MainWindow : Window
             e.Handled = true;
         };
 
-        GraphCanvas.Children.Add(handle);
+        _painter.Add(handle);
     }
 
     private void UpdateLineDrag(double mouseY)
@@ -1096,89 +915,5 @@ public partial class MainWindow : Window
         // to avoid accumulating drift.
         var shift = (mouseY - drag.StartY) / _graphPlotHeight * (drag.StartMax - drag.StartMin);
         _viewModel.SetPlotLineRange(drag.Line, drag.StartMin + shift, drag.StartMax + shift);
-    }
-
-    // Frozen plot-line brushes by hex string, so redraws don't re-parse colors and allocate brushes per line.
-    private static readonly Dictionary<string, SolidColorBrush> BrushCache = [];
-
-    private static SolidColorBrush CreateBrush(string hexColor)
-    {
-        if (BrushCache.TryGetValue(hexColor, out var cached))
-        {
-            return cached;
-        }
-
-        var color = Colors.White;
-        try
-        {
-            if (ColorConverter.ConvertFromString(hexColor) is Color parsed)
-            {
-                color = parsed;
-            }
-        }
-        catch (FormatException)
-        {
-            // Settings validation normally prevents this; fall back to white for a hand-edited settings.json.
-        }
-
-        return BrushCache[hexColor] = Freeze(new SolidColorBrush(color));
-    }
-
-    private void AddLine(double x1, double y1, double x2, double y2, Brush brush, double opacity)
-    {
-        var line = new Line
-        {
-            X1 = x1,
-            Y1 = y1,
-            X2 = x2,
-            Y2 = y2,
-            Stroke = new SolidColorBrush(((SolidColorBrush)brush).Color) { Opacity = opacity },
-            StrokeThickness = 1
-        };
-
-        GraphCanvas.Children.Add(line);
-    }
-
-    private void AddDashedLine(double x1, double y1, double x2, double y2, Brush brush)
-    {
-        var line = new Line
-        {
-            X1 = x1,
-            Y1 = y1,
-            X2 = x2,
-            Y2 = y2,
-            Stroke = brush,
-            StrokeThickness = 1.5,
-            StrokeDashArray = new DoubleCollection { 4, 3 }
-        };
-
-        GraphCanvas.Children.Add(line);
-    }
-
-    private void AddText(double x, double y, string text, double fontSize)
-    {
-        var label = new TextBlock
-        {
-            Text = text,
-            FontSize = fontSize,
-            Foreground = Brushes.White,
-            Margin = new Thickness(x, y, 0, 0)
-        };
-
-        GraphCanvas.Children.Add(label);
-    }
-
-    private void AddValueLabel(double x, double y, string text, Color color)
-    {
-        var label = new TextBlock
-        {
-            Text = text,
-            FontSize = 12,
-            Foreground = new SolidColorBrush(color),
-            Background = new SolidColorBrush(Color.FromArgb(220, 11, 18, 32)),
-            Margin = new Thickness(x, y, 0, 0)
-        };
-
-        GraphCanvas.Children.Add(label);
     }
 }

@@ -2,10 +2,6 @@ using LandingRecorder.Models;
 
 namespace LandingRecorder.ViewModels;
 
-/// <summary>One recorded position in a runway end's frame (feet past the landing threshold / right of centerline).</summary>
-/// <param name="StartsSegment">True where the path restarts after leaving this runway (e.g. a second approach after a go-around).</param>
-public readonly record struct RunwayPathPoint(double Along, double Cross, bool OnGround, bool Touchdown, bool StartsSegment);
-
 /// <summary>
 /// Everything the top-down runway view draws for the cursor point: the runway end it's about, the marking
 /// positions under the current settings, the horizontal extent to show, the aircraft's path over that runway
@@ -31,21 +27,8 @@ public sealed record RunwaySituation(
             return null;
         }
 
+        // The track keeps each end's path up to date as points come in, so nothing is re-projected here.
         var end = track.Ends[endIndex];
-        var path = new List<RunwayPathPoint>();
-        var previousIndex = -2;
-        for (var i = 0; i < points.Count && i < track.Assignments.Count; i++)
-        {
-            if (track.Assignments[i] != endIndex || points[i].Position is not { } sample)
-            {
-                continue;
-            }
-
-            var (along, cross) = end.Project(sample.Latitude, sample.Longitude);
-            path.Add(new RunwayPathPoint(along, cross, sample.OnGround, points[i].TouchdownSim, StartsSegment: i != previousIndex + 1));
-            previousIndex = i;
-        }
-
         var (cursorAlong, cursorCross) = end.Project(cursor.Latitude, cursor.Longitude);
         return new RunwaySituation(
             end,
@@ -53,7 +36,7 @@ public sealed record RunwaySituation(
             end.TouchdownZoneEndFeet(settings.TouchdownZoneLengthFeet),
             end.RunwayStartFeet - settings.RunwayViewMarginBeforeFeet,
             end.RunwayEndFeet + settings.RunwayViewMarginAfterFeet,
-            path,
+            track.PathOf(endIndex),
             cursor,
             cursorAlong,
             cursorCross);

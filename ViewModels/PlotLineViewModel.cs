@@ -25,6 +25,8 @@ public sealed class PlotLineViewModel : ObservableObject
     private bool _isVisible = true;
     private bool _isAvailable = true;
     private string? _unavailableReason;
+    // Set when the line's own settings are unusable (from a hand-edited file); it then stays unavailable.
+    private readonly string? _settingsError;
 
     public PlotLineViewModel(PlotLineSettings settings)
     {
@@ -36,15 +38,28 @@ public sealed class PlotLineViewModel : ObservableObject
         _recordKeys = settings.Variables.Select(variable => variable.RecordKey).ToArray();
         _legacyRecordKeys = settings.Variables.Select(variable => variable.LegacyRecordKey).ToArray();
 
-        // Settings validation normally guarantees this compiles; a hand-edited settings.json might not.
+        // The editors' validation normally guarantees a compiling formula and a valid range; a hand-edited
+        // settings.json or recording might not. Such a line is shown as unavailable with the reason instead.
         if (Formula.TryCompile(settings.Formula, settings.Variables.Count, out var formula, out var error))
         {
             _formula = formula;
         }
         else
         {
-            AppLogger.WriteLine($"Plot line '{settings.Name}': invalid formula ignored: {error}");
-            SetAvailability(false, $"Invalid formula: {error}");
+            _settingsError = $"Invalid formula: {error}";
+        }
+
+        if (_settingsError is null && !settings.HasValidRange)
+        {
+            _settingsError = $"Invalid range {settings.Min}..{settings.Max}: min must be less than max";
+            _min = 0;
+            _max = 1;
+        }
+
+        if (_settingsError is not null)
+        {
+            AppLogger.WriteLine($"Plot line '{settings.Name}' ignored: {_settingsError}");
+            SetAvailability(false, _settingsError);
         }
     }
 
@@ -69,7 +84,7 @@ public sealed class PlotLineViewModel : ObservableObject
             // Tolerance: repeated symmetric zooms can leave the center a rounding error away from zero.
             var isSymmetric = Math.Abs(_min + _max) <= (_max - _min) * 1e-9;
             return isSymmetric
-                ?$"±{Format(_max)}{suffix}"
+                ? $"±{Format(_max)}{suffix}"
                 : $"{Format(_min)}–{Format(_max)}{suffix}";
         }
     }
@@ -86,7 +101,7 @@ public sealed class PlotLineViewModel : ObservableObject
     public string? UnavailableReason => _unavailableReason;
 
     /// <summary>Whether the graph should draw this line at all.</summary>
-    public bool ShouldDraw => _isVisible && _isAvailable && _formula is not null;
+    public bool ShouldDraw => _isVisible && _isAvailable && _settingsError is null;
 
     /// <summary>
     /// The line's display value at <paramref name="point"/>, or null if any variable is missing at that
@@ -183,9 +198,9 @@ public sealed class PlotLineViewModel : ObservableObject
     /// </summary>
     public void UpdateAvailability(IReadOnlyDictionary<string, string>? recordedVariables)
     {
-        if (_formula is null)
+        if (_settingsError is not null)
         {
-            return; // Stays unavailable with its formula error.
+            return; // Stays unavailable with its own error (invalid formula or range).
         }
 
         if (recordedVariables is null)

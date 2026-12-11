@@ -98,11 +98,51 @@ public class RunwayTests
         Assert.Equal([null, null], track.Assignments);
 
         var far = NorthSouth with { AirportIcao = "FAR", Latitude = 48 };
-        Assert.True(track.AddNearbyRunways([NorthSouth, far], points[0].Position!, points));
+        Assert.Equal([NorthSouth], track.AddNearbyRunways([NorthSouth, far], points[0].Position!, points));
         Assert.Equal([NorthSouth], track.Runways);
         Assert.NotNull(track.Assignments[0]);
         Assert.Null(track.Assignments[1]);
-        Assert.False(track.AddNearbyRunways([NorthSouth], points[0].Position!, points));
+        Assert.Empty(track.AddNearbyRunways([NorthSouth], points[0].Position!, points));
+    }
+
+    [Fact]
+    public void TrackKeepsEachEndsPathWithSegmentStarts()
+    {
+        // Approach, leave the runway's box (too high), come back: the second approach starts a new segment.
+        var points = new List<DataPoint>
+        {
+            new(0, new Dictionary<string, double>(), Position: Sample(-3000, 0)),
+            new(1, new Dictionary<string, double>(), Position: Sample(-2000, 10)),
+            new(2, new Dictionary<string, double>(), Position: Sample(-1000, 0, agl: 5000)),
+            new(3, new Dictionary<string, double>(), TouchdownSim: true, Position: Sample(500, -5)),
+        };
+        var track = new RunwayTrack();
+        track.Reset([NorthSouth], points);
+
+        var endIndex = track.Assignments[0]!.Value;
+        var path = track.PathOf(endIndex);
+        Assert.Equal(3, path.Count);
+        Assert.Equal([true, false, true], path.Select(point => point.StartsSegment));
+        Assert.True(path[2].Touchdown);
+        Assert.Equal(track.Ends[endIndex].Project(points[3].Position!.Latitude, points[3].Position!.Longitude).Along, path[2].Along, 6);
+
+        // Appending extends the path without rebuilding it.
+        track.Append(new DataPoint(4, new Dictionary<string, double>(), Position: Sample(1500, 0)));
+        Assert.Equal(4, track.PathOf(endIndex).Count);
+        Assert.False(track.PathOf(endIndex)[3].StartsSegment);
+    }
+
+    [Theory]
+    [InlineData(90, 20, 0, 20, 0)]       // straight from the right
+    [InlineData(270, 20, 0, -20, 0)]     // from the left
+    [InlineData(0, 15, 0, 0, 15)]        // on the nose
+    [InlineData(180, 15, 0, 0, -15)]     // tailwind
+    [InlineData(200, 10, 160, 6.4278761, 7.6604444)] // 40° from the right of runway 16
+    public void WindComponentsRelativeToRunway(double windFrom, double speed, double runwayHeading, double expectedCross, double expectedHead)
+    {
+        var (cross, head) = RunwayGeometry.WindComponents(windFrom, speed, runwayHeading);
+        Assert.Equal(expectedCross, cross, 6);
+        Assert.Equal(expectedHead, head, 6);
     }
 
     [Fact]

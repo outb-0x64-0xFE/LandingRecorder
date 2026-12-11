@@ -13,12 +13,10 @@
 
   <ItemGroup>
     <Compile Include="..\Formulas\Formula.cs" Link="Linked\Formula.cs" />
-    <Compile Include="..\Models\AppSettings.cs" Link="Linked\AppSettings.cs" />
-    <Compile Include="..\Models\PlotLineSettings.cs" Link="Linked\PlotLineSettings.cs" />
-    <Compile Include="..\Models\DataPoint.cs" Link="Linked\DataPoint.cs" />
-    <Compile Include="..\Models\Recording.cs" Link="Linked\Recording.cs" />
-    <Compile Include="..\Models\Runway.cs" Link="Linked\Runway.cs" />
+    <!-- Every Models file, so they must all stay free of WPF/SimConnect/AppLogger dependencies. -->
+    <Compile Include="..\Models\*.cs" LinkBase="Linked\Models" />
     <Compile Include="..\WindowVideoCapture\AppLogger.cs" Link="Linked\AppLogger.cs" />
+    <Compile Include="..\Services\RecordingJournalWriter.cs" Link="Linked\RecordingJournalWriter.cs" />
   </ItemGroup>
 
   <ItemGroup>

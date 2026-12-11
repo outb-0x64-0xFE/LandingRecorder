@@ -7,7 +7,7 @@ namespace LandingRecorder.ViewModels;
 /// <summary>
 /// Editable working copy of the displayed recording's plot lines for the recording plot lines window. Like
 /// <see cref="SettingsViewModel"/>, nothing touches the app until OK: the caller then passes <see cref="ToSettings"/>
-/// to <c>MainViewModel.ApplyRecordingPlotLines</c>. Formulas and display settings are free, but variables can only be
+/// to <c>MainViewModel.ApplyRecordingPlotLines</c>, which applies them on screen (Save writes them into the file). Formulas and display settings are free, but variables can only be
 /// picked from what's recorded in the data (a restricted <see cref="VariableCatalog"/>: its simvars with their units,
 /// its devices and their axes; the recording may come from another PC), which is also listed for reference.
 /// </summary>
@@ -38,9 +38,7 @@ public sealed class RecordingPlotLinesViewModel : ObservableObject
         Note = (usesDefaults
                 ? "This recording was made before plot lines were stored in recordings, so it's shown with the default plot lines. "
                 : "")
-            + (fileName is null
-                ? "OK applies the lines; they're stored in the file when the recording is saved."
-                : "OK stores the lines in the recording file. The default plot lines in Settings don't change.");
+            + "OK applies the lines on screen; Save in the main window then writes them into the recording's file. The default plot lines in Settings don't change.";
         RecordedVariables = DescribeRecordedVariables(recordedVariables);
 
         UseDefaultsCommand = new RelayCommand(() =>

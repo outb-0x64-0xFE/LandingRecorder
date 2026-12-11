@@ -19,7 +19,7 @@ public sealed record Recording(
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<RunwayInfo>? Runways = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<PlotLineSettings>? PlotLines = null)
 {
-    private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
+    internal static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
 
     public static Recording Load(string filePath)
     {
@@ -32,19 +32,26 @@ public sealed record Recording(
             throw new InvalidDataException("File is not a recording (missing 'Variables' or 'Points').");
         }
 
-        // Re-key case-insensitively so lookups match settings regardless of how the names were typed.
-        return new Recording(
-            new Dictionary<string, string>(recording.Variables, StringComparer.OrdinalIgnoreCase),
-            recording.Points.Select(point => point with
-            {
-                Values = new Dictionary<string, double>(point.Values ?? new Dictionary<string, double>(), StringComparer.OrdinalIgnoreCase),
-            }).ToList(),
-            recording.Runways,
-            recording.PlotLines);
+        return recording.Normalized();
     }
 
-    public void Save(string filePath)
+    /// <summary>
+    /// Re-keys everything case-insensitively (so lookups match settings regardless of how the names were typed),
+    /// packs the points' values into the compact form, and repairs what a hand-edited file may lack.
+    /// </summary>
+    internal Recording Normalized()
     {
-        File.WriteAllText(filePath, JsonSerializer.Serialize(this, JsonOptions));
+        var layout = new RecordedValueLayout(Variables.Keys);
+        return new Recording(
+            new Dictionary<string, string>(Variables, StringComparer.OrdinalIgnoreCase),
+            Points.Where(point => point is not null).Select(point => point with
+            {
+                Values = RecordedValues.From(layout, point.Values ?? new Dictionary<string, double>()),
+            }).ToList(),
+            Runways?.Where(runway => runway is not null).ToList(),
+            PlotLines?.Where(line => line is not null).Select(line => line.Normalized()).ToList());
     }
+
+    /// <summary>Writes the file atomically, so a crash mid-write can't leave a truncated recording.</summary>
+    public void Save(string filePath) => AtomicFile.WriteAllText(filePath, JsonSerializer.Serialize(this, JsonOptions));
 }

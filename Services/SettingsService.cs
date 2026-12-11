@@ -22,7 +22,7 @@ public sealed class SettingsService
         try
         {
             var json = File.ReadAllText(FilePath);
-            return (JsonSerializer.Deserialize<AppSettings>(json, JsonOptions) ?? new AppSettings()).MigrateLegacyJoystick();
+            return (JsonSerializer.Deserialize<AppSettings>(json, JsonOptions) ?? new AppSettings()).Normalized();
         }
         catch (Exception ex)
         {
@@ -33,8 +33,8 @@ public sealed class SettingsService
 
     public void Save(AppSettings settings)
     {
-        var json = JsonSerializer.Serialize(settings, JsonOptions);
-        File.WriteAllText(FilePath, json);
+        // Atomic: a crash mid-write must not leave a truncated file, which Load would replace with the defaults.
+        AtomicFile.WriteAllText(FilePath, JsonSerializer.Serialize(settings, JsonOptions));
         AppLogger.WriteLine($"Settings saved: {FilePath}");
     }
 }
