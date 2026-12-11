@@ -82,5 +82,5 @@ The app follows a hand-rolled MVVM layer (no CommunityToolkit.Mvvm or other MVVM
 ## Known limitations (accepted, deliberately not fixed)
 
 - **Window resize mid-recording:** the WGC frame pool is created once per `Start()` at the window's size then and is never recreated, so resizing MSFS or toggling fullscreen *during* a recording makes every later frame's `CopyResource` fail (frozen video for the rest of that recording). The next recording is fine since `Start()` re-reads the size.
-- **Go-around without touchdown:** auto-stop only arms on the `SimOnGround` false→true transition, so after an auto-started approach that goes around, recording continues until the next touchdown (one long recording).
-- **Saving a very long recording blocks the UI briefly:** the auto-save at stop serializes all points on the UI thread. Likewise a flight reset from the air onto the runway can auto-start a recording with no touchdown to stop it.
+- **Go-around without touchdown:** auto-stop only arms on the `SimOnGround` false→true transition, so after an auto-started approach that goes around, recording continues until the next touchdown (one long recording). Likewise a flight reset from the air onto the runway can auto-start a recording with no touchdown to stop it.
+- **Saving a very long recording blocks the UI briefly:** the auto-save at stop serializes all points on the UI thread.
