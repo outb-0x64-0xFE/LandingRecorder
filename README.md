@@ -150,7 +150,7 @@ When a recording stops, its files are saved automatically to the **Save recordin
 
 | File | Contents |
 |---|---|
-| `flight-YYYYMMDD-HHMMSS.mp4` | H.264 video of the simulator window, including the simulator's sound. |
+| `flight-YYYYMMDD-HHMMSS.mp4` | H.264 video of the simulator window, including the simulator's sound. At 1920×1080 and 60 fps it takes about 45 MB per minute, less when the picture changes little. |
 | `flight-YYYYMMDD-HHMMSS.json` | The recorded data, saved under the same name as the video. |
 
 If video recording is turned off in Settings, or the simulator window can't be found, only the `.json` file is written. Nothing is saved if no data points were recorded.
@@ -165,7 +165,7 @@ With **Record runway situation** on (the default), each point also has a `Positi
 
 When a recording stops, or when you **Load** a file, the graph shows the data. If a matching `.mp4` exists next to the `.json`, the video appears behind the graph.
 
-- The graph shows **at most 30 seconds at a time**. For longer data, use the **scrollbar under the graph** (its text shows which part you're looking at, e.g. `185.0–215.0 s of 300.0 s`), or hold **Shift** and turn the mouse wheel over the graph. Data of 30 seconds or less is shown in full.
+- The graph shows **at most 30 seconds at a time**. For longer data, use the **scrollbar under the graph** (its text shows which part you're looking at, e.g. `185.0–215.0 s of 300.0 s`), or hold **Shift** and turn the mouse wheel over the graph. Scrolling pauses the video if it's playing; **Play** continues from where it was. Data of 30 seconds or less is shown in full.
 - While **recording**, the graph follows the latest data. Scroll back to look at earlier data; scroll to the end again to follow the latest data.
 - **Click or drag on the graph** (left mouse button) to move the white cursor line. The video jumps to that moment, and every visible line shows a label with its value there, for example `Pitch 6.3°` or `AGL 2.4 ft`. The cursor also shows the time.
 - **Play / Pause** play the video. The cursor follows playback, so the value labels update as the video runs. When the cursor gets near the right edge of the graph, the graph moves on by most of a page, so the cursor always stays in view and easy to grab. Pressing Play at the end of the video starts again from the beginning.

@@ -23,6 +23,16 @@ public sealed class WindowVideoRecorder : IDisposable
     // in this version (only the wrong "H264Es" elementary-stream variant exists there).
     private static readonly Guid MFVideoFormatH264 = new("34363248-0000-0010-8000-00AA00389B71");
 
+    // Encoder settings not exposed by SharpDX (GUIDs from mfapi.h / codecapi.h).
+    private static readonly Guid Mpeg2ProfileKey = new("ad76a80b-2d5c-4e0b-b375-64e520137036"); // MF_MT_MPEG2_PROFILE
+    private const int H264ProfileHigh = 100; // eAVEncH264VProfile_High
+    private static readonly Guid CodecApiRateControlMode = new("1c0608e9-370c-4710-8a58-cb6181c42423");
+    private const int RateControlPeakConstrainedVbr = 1; // eAVEncCommonRateControlMode_PeakConstrainedVBR
+    private static readonly Guid CodecApiMeanBitRate = new("f7222374-2144-4815-b550-a37f8e12ee52");
+    private static readonly Guid CodecApiMaxBitRate = new("9651eae4-39b9-4ebf-85ef-d7f444ec7465");
+    private static readonly Guid CodecApiGopSize = new("95f31b26-95a4-41aa-9303-246a7fc6eef1");
+    private static readonly Guid MftFriendlyNameKey = new("314ffbae-5b41-4c95-9c19-4e7d586face3"); // MFT_FRIENDLY_NAME_Attribute
+
     private readonly IntPtr _windowHandle;
     private readonly int _targetProcessId;
     private readonly object _captureLock = new();
@@ -222,11 +232,22 @@ public sealed class WindowVideoRecorder : IDisposable
 
         try
         {
-            CreateSinkWriter(outputPath, framesPerSecond);
+            CreateSinkWriter(outputPath, framesPerSecond, compact: true);
         }
-        catch (Exception ex)
+        catch (Exception compactEx)
         {
-            throw new InvalidOperationException("The MP4 sink writer could not be created.", ex); // Start() cleans up.
+            // An encoder that rejects the VBR/profile/GOP settings still gets the plain CBR setup that always worked.
+            AppLogger.WriteLine($"Compact video encoder settings rejected, falling back to CBR: {compactEx.Message}");
+            _sinkWriter?.Dispose();
+            _sinkWriter = null;
+            try
+            {
+                CreateSinkWriter(outputPath, framesPerSecond, compact: false);
+            }
+            catch (Exception ex)
+            {
+                throw new InvalidOperationException("The MP4 sink writer could not be created.", ex); // Start() cleans up.
+            }
         }
 
         _frameChannel = Channel.CreateBounded<PendingFrame>(new BoundedChannelOptions(RingBufferSlotCount)
@@ -247,9 +268,20 @@ public sealed class WindowVideoRecorder : IDisposable
 
     private static long Pack(int hi, int lo) => ((long)hi << 32) | (uint)lo;
 
-    private void CreateSinkWriter(string outputPath, double framesPerSecond)
+    /// <summary>
+    /// Creates the sink writer. <paramref name="compact"/> asks the encoder for peak-constrained VBR at ~0.05 bits
+    /// per pixel per frame (6.2 Mbps average at 1080p60, peaks up to 2x), High profile and a keyframe every 2 s:
+    /// about half the size of the old CBR at 0.10 bpp with no visible loss, and quiet stretches (taxi, rollout)
+    /// cost even less. Encoders otherwise default to Baseline profile and CBR. Without it, that old CBR setup.
+    /// The encoder input type must stay minimal (as below): a type with extra attributes (e.g. a decoder's output
+    /// type) made the sink writer insert a converter that forced a constant frame rate, moving frames off their
+    /// capture timestamps and so out of sync with the data.
+    /// </summary>
+    private void CreateSinkWriter(string outputPath, double framesPerSecond, bool compact)
     {
-        var bitrate = (int)Math.Clamp(Width * Height * framesPerSecond * 0.10, 4_000_000, 50_000_000);
+        var bitrate = compact
+            ? (int)Math.Clamp(Width * Height * framesPerSecond * 0.05, 2_000_000, 25_000_000)
+            : (int)Math.Clamp(Width * Height * framesPerSecond * 0.10, 4_000_000, 50_000_000);
 
         // The sink writer keeps its own references to the attributes and media types, so ours are released here.
         using var attributes = new MediaAttributes(3);
@@ -267,6 +299,10 @@ public sealed class WindowVideoRecorder : IDisposable
         outputType.Set(MediaTypeAttributeKeys.FrameSize, Pack(Width, Height));
         outputType.Set(MediaTypeAttributeKeys.FrameRate, Pack((int)framesPerSecond, 1));
         outputType.Set(MediaTypeAttributeKeys.PixelAspectRatio, Pack(1, 1));
+        if (compact)
+        {
+            outputType.Set(Mpeg2ProfileKey, H264ProfileHigh);
+        }
         _sinkWriter.AddStream(outputType, out _sinkStreamIndex);
 
         using var inputType = new MediaType();
@@ -275,7 +311,21 @@ public sealed class WindowVideoRecorder : IDisposable
         inputType.Set(MediaTypeAttributeKeys.InterlaceMode, (int)VideoInterlaceMode.Progressive);
         inputType.Set(MediaTypeAttributeKeys.FrameSize, Pack(Width, Height));
         inputType.Set(MediaTypeAttributeKeys.FrameRate, Pack((int)framesPerSecond, 1));
-        _sinkWriter.SetInputMediaType(_sinkStreamIndex, inputType, null);
+        if (compact)
+        {
+            // The sink writer hands these to the encoder via ICodecAPI.
+            using var encoderParameters = new MediaAttributes(4);
+            encoderParameters.Set(CodecApiRateControlMode, RateControlPeakConstrainedVbr);
+            encoderParameters.Set(CodecApiMeanBitRate, bitrate);
+            encoderParameters.Set(CodecApiMaxBitRate, bitrate * 2);
+            encoderParameters.Set(CodecApiGopSize, Math.Max(1, (int)Math.Round(framesPerSecond * 2)));
+            _sinkWriter.SetInputMediaType(_sinkStreamIndex, inputType, encoderParameters);
+        }
+        else
+        {
+            _sinkWriter.SetInputMediaType(_sinkStreamIndex, inputType, null);
+        }
+        LogEncoderSettings();
 
         if (_audioEnabled)
         {
@@ -302,6 +352,50 @@ public sealed class WindowVideoRecorder : IDisposable
         }
 
         _sinkWriter.BeginWriting();
+    }
+
+    /// <summary>
+    /// Logs the video encoder and the settings it actually applied: an encoder may accept settings it ignores,
+    /// so this is the only way to tell from app.log what a recording got. Never throws.
+    /// </summary>
+    private void LogEncoderSettings()
+    {
+        try
+        {
+            _sinkWriter!.GetServiceForStream(_sinkStreamIndex, Guid.Empty, typeof(Transform).GUID, out var transformPointer);
+            using var transform = new Transform(transformPointer);
+
+            var name = "unknown encoder";
+            try { name = transform.Attributes.Get<string>(MftFriendlyNameKey); } catch { }
+
+            var profile = "?";
+            try
+            {
+                transform.GetOutputCurrentType(0, out var outputType);
+                using (outputType)
+                {
+                    profile = outputType.Get<int>(Mpeg2ProfileKey).ToString();
+                }
+            }
+            catch { }
+
+            var codecApi = (ICodecAPI)Marshal.GetObjectForIUnknown(transformPointer);
+            try
+            {
+                string Read(Guid api) => codecApi.GetValue(ref api, out var value) == 0 ? $"{value}" : "?";
+                AppLogger.WriteLine(
+                    $"Video encoder: {name}, {Width}x{Height}, profile {profile}, rate control {Read(CodecApiRateControlMode)}, " +
+                    $"mean {Read(CodecApiMeanBitRate)} bps, max {Read(CodecApiMaxBitRate)} bps, GOP {Read(CodecApiGopSize)}.");
+            }
+            finally
+            {
+                Marshal.ReleaseComObject(codecApi);
+            }
+        }
+        catch (Exception ex)
+        {
+            AppLogger.WriteLine($"Could not query video encoder settings: {ex.Message}");
+        }
     }
 
     private async Task EncodeAudioAsync(ChannelReader<AudioChunk> reader)
@@ -764,5 +858,19 @@ public sealed class WindowVideoRecorder : IDisposable
     private interface IDirect3DDxgiInterfaceAccess
     {
         IntPtr GetInterface([In] ref Guid iid);
+    }
+
+    // Only the methods up to GetValue are declared; the vtable order must match codecapi.h.
+    [ComImport]
+    [Guid("901db4c7-31ce-41a2-85dc-8fa0bf41b8da")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface ICodecAPI
+    {
+        [PreserveSig] int IsSupported(ref Guid api);
+        [PreserveSig] int IsModifiable(ref Guid api);
+        [PreserveSig] int GetParameterRange(ref Guid api, IntPtr valueMin, IntPtr valueMax, IntPtr steppingDelta);
+        [PreserveSig] int GetParameterValues(ref Guid api, IntPtr values, IntPtr valuesCount);
+        [PreserveSig] int GetDefaultValue(ref Guid api, IntPtr value);
+        [PreserveSig] int GetValue(ref Guid api, out object? value);
     }
 }

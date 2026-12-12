@@ -152,7 +152,7 @@
                        Maximum="{Binding ViewScrollMaximum, Mode=OneWay}"
                        ViewportSize="{Binding ViewWindowSeconds, Mode=OneWay}"
                        LargeChange="{Binding ViewWindowSeconds, Mode=OneWay}" SmallChange="1"
-                       Value="{Binding ViewStartSeconds, Mode=TwoWay}"
+                       Value="{Binding ViewStartSeconds, Mode=TwoWay}" Scroll="ViewScrollBar_Scroll"
                        ToolTip="Scroll through time (or Shift+wheel over the graph)" />
         </DockPanel>
 

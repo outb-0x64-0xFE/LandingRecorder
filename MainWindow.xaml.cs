@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
@@ -357,8 +358,25 @@ public partial class MainWindow : Window
             return;
         }
 
+        PauseForUserScroll();
         _viewModel.ScrollViewTo(_viewModel.ViewStartSeconds - e.Delta / 120.0 * _viewModel.ViewWindowSeconds / 10);
         e.Handled = true;
+    }
+
+    /// <summary>Raised only by user interaction with the scrollbar (drag, track click, arrows), not by binding updates.</summary>
+    private void ViewScrollBar_Scroll(object sender, ScrollEventArgs e) => PauseForUserScroll();
+
+    /// <summary>
+    /// Playback pages the graph to keep its cursor in view, which would snap a user's scroll straight back, so
+    /// scrolling pauses it. Unlike a scrub it stays paused: scrolling doesn't move the video position, so resuming
+    /// would page the view back to the cursor.
+    /// </summary>
+    private void PauseForUserScroll()
+    {
+        if (_viewModel.IsVideoPlaying)
+        {
+            _viewModel.PauseVideoCommand.Execute(null);
+        }
     }
 
     private void GraphCanvas_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
