@@ -4,6 +4,6 @@
              xmlns:local="clr-namespace:LandingRecorder"
              StartupUri="MainWindow.xaml">
     <Application.Resources>
-         
+        <ResourceDictionary Source="ButtonStyles.xaml" />
     </Application.Resources>
 </Application>

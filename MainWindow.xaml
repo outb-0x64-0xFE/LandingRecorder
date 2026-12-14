@@ -34,7 +34,7 @@
                 </StackPanel>
             </Border>
 
-            <Button Content="{Binding RecordButtonLabel}" Width="100" Height="28" Margin="0,0,8,0" Click="RecordButton_Click" IsEnabled="{Binding IsSimConnected}" />
+            <Button Content="{Binding RecordButtonLabel}" Style="{StaticResource RecordButton}" Width="110" Height="28" Margin="0,0,8,0" Click="RecordButton_Click" IsEnabled="{Binding IsSimConnected}" />
             <Border Background="#12233c" CornerRadius="8" Padding="8,4" Margin="0,0,8,0">
                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                     <CheckBox IsChecked="{Binding AutoCaptureEnabled, Mode=TwoWay}" VerticalAlignment="Center" Margin="0,0,6,0" />

@@ -30,7 +30,7 @@
     <Style TargetType="ComboBox">
         <Setter Property="Margin" Value="0,0,0,8" />
     </Style>
-    <Style TargetType="Button">
+    <Style TargetType="Button" BasedOn="{StaticResource BaseButton}">
         <Setter Property="Height" Value="24" />
         <Setter Property="Padding" Value="8,0" />
     </Style>
