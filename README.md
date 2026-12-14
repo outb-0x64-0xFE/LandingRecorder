@@ -176,7 +176,7 @@ Each line is scaled independently. Every line has its own minimum–maximum rang
 
 ### Runway view
 
-![Runway view at touchdown on LIRF 07: the aircraft 589 ft past the aiming point, 3 ft right of the centerline](docs/screenshots/runway-view.png)
+![Runway view at touchdown on LIRF 07: the aircraft 697 ft past the aiming point, 7 ft right of the centerline](docs/screenshots/runway-view.png)
 
 When the data contains positions (see **Record runway situation** in [Settings](#settings)), a top-down view of the runway appears in a band under the graph, and the graph gets shorter to make room for it. The runway is drawn left to right in the landing direction, from a margin before its start to a margin past its far end:
 
