@@ -708,9 +708,10 @@ public sealed class WindowVideoRecorder : IDisposable
             return null;
         }
 
+        object? encoder = null;
         try
         {
-            var encoder = Marshal.GetUniqueObjectForIUnknown(_videoEncoder);
+            encoder = Marshal.GetUniqueObjectForIUnknown(_videoEncoder);
             var api = CodecApiForceKeyFrame;
             if (encoder is ICodecAPI codecApi && codecApi.IsSupported(ref api) == 0)
             {
@@ -721,6 +722,10 @@ public sealed class WindowVideoRecorder : IDisposable
         catch (Exception ex)
         {
             AppLogger.WriteLine($"Could not query keyframe forcing: {ex.Message}");
+            if (encoder is not null)
+            {
+                Marshal.ReleaseComObject(encoder);
+            }
             return null;
         }
 
@@ -839,14 +844,18 @@ public sealed class WindowVideoRecorder : IDisposable
 
         _frameChannel?.Writer.TryComplete();
 
-        _encoderTask?.GetAwaiter().GetResult();
+        // Logged whenever frames were encoded, also without the encoder pointer (that's when it helps most).
+        if (_encoderTask is not null)
+        {
+            _encoderTask.GetAwaiter().GetResult();
+            AppLogger.WriteLine(
+                $"Video encoder: {Interlocked.Read(ref _encodedFrameCount)} frames encoded, {Interlocked.Read(ref _encodeErrorCount)} failed, " +
+                $"{Interlocked.Read(ref _forcedKeyFrameCount)} keyframes forced.");
+        }
         _encoderTask = null;
         _frameChannel = null;
         if (_videoEncoder != IntPtr.Zero)
         {
-            AppLogger.WriteLine(
-                $"Video encoder: {Interlocked.Read(ref _encodedFrameCount)} frames encoded, {Interlocked.Read(ref _encodeErrorCount)} failed, " +
-                $"{Interlocked.Read(ref _forcedKeyFrameCount)} keyframes forced.");
             Marshal.Release(_videoEncoder);
             _videoEncoder = IntPtr.Zero;
         }
