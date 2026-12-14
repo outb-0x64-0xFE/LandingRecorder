@@ -35,7 +35,11 @@ public partial class MainWindow : Window
     private Rectangle? _magnifierSelectionOutline;
     private Rectangle? _magnifierInset;
     private Point? _magnifierMoveOffset;
-    private bool _legendPositioned;
+    // The legend keeps its distance from the nearer side of the graph (initially 10 from the right) and from the top,
+    // so it grows away from the edge it's docked to and stays put when the window is resized.
+    private bool _legendAnchorRight = true;
+    private double _legendSideGap = 10;
+    private double _legendTop = 10;
     private Point? _legendDragOffset;
     private LineDrag? _lineDrag;
     private double _graphPlotHeight;
@@ -61,7 +65,11 @@ public partial class MainWindow : Window
         DataContext = _viewModel;
         _viewModel.GraphInvalidated += (_, _) => DrawGraph();
         _viewModel.PropertyChanged += ViewModel_PropertyChanged;
-        GraphCanvas.SizeChanged += (_, _) => DrawGraph();
+        GraphCanvas.SizeChanged += (_, _) =>
+        {
+            PlaceLegend();
+            DrawGraph();
+        };
         GraphCanvas.LostMouseCapture += (_, _) =>
         {
             // e.g. Alt+Tab mid-drag: no MouseUp arrives, so end the drag/scrub here or playback stays paused.
@@ -652,17 +660,24 @@ public partial class MainWindow : Window
         e.Handled = true;
     }
 
-    private void LegendPanel_SizeChanged(object sender, SizeChangedEventArgs e)
+    // Re-placed whenever the legend (a loaded recording widens its range column, collapsing) or the graph changes size,
+    // so it never sticks out past the graph's edge.
+    private void LegendPanel_SizeChanged(object sender, SizeChangedEventArgs e) => PlaceLegend();
+
+    /// <summary>Positions the legend from its anchor (<see cref="_legendAnchorRight"/>, side gap, top), kept inside the graph.</summary>
+    private void PlaceLegend()
     {
-        // Positions the panel near its old fixed top-right spot exactly once, the first time
-        // both it and GraphCanvas have a real size - afterward, dragging (or collapsing, which
-        // also raises SizeChanged) must never snap it back here.
-        if (_legendPositioned || LegendPanel.ActualWidth <= 0 || GraphCanvas.ActualWidth <= 0)
+        var width = LegendPanel.ActualWidth;
+        var canvasWidth = GraphCanvas.ActualWidth;
+        if (width <= 0 || canvasWidth <= 0)
         {
             return;
         }
-        _legendPositioned = true;
-        LegendPanel.Margin = new Thickness(Math.Max(0, GraphCanvas.ActualWidth - LegendPanel.ActualWidth - 10), 10, 0, 0);
+
+        var left = _legendAnchorRight ? canvasWidth - width - _legendSideGap : _legendSideGap;
+        left = Math.Clamp(left, 0, Math.Max(0, canvasWidth - width));
+        var top = Math.Clamp(_legendTop, 0, Math.Max(0, GraphCanvas.ActualHeight - LegendPanel.ActualHeight));
+        LegendPanel.Margin = new Thickness(left, top, 0, 0);
     }
 
     private void LegendCaption_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
@@ -685,9 +700,15 @@ public partial class MainWindow : Window
         var canvasWidth = GraphCanvas.ActualWidth;
         var canvasHeight = GraphCanvas.ActualHeight;
 
-        var left = Math.Clamp(mousePos.X - offset.X, 0, Math.Max(0, canvasWidth - LegendPanel.ActualWidth));
+        var width = LegendPanel.ActualWidth;
+        var left = Math.Clamp(mousePos.X - offset.X, 0, Math.Max(0, canvasWidth - width));
         var top = Math.Clamp(mousePos.Y - offset.Y, 0, Math.Max(0, canvasHeight - LegendPanel.ActualHeight));
         LegendPanel.Margin = new Thickness(left, top, 0, 0);
+
+        // Dock to whichever side the legend is now nearer to.
+        _legendAnchorRight = left + width / 2 > canvasWidth / 2;
+        _legendSideGap = _legendAnchorRight ? canvasWidth - width - left : left;
+        _legendTop = top;
     }
 
     private void LegendCaption_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
