@@ -20,6 +20,8 @@ public partial class App : Application
         MediaFactory.Startup(MediaFactory.Version, 0);
         _mfInitialized = true;
 
+        WindowTitleBar.ApplyToAllWindows();
+
         base.OnStartup(e);
     }
 
