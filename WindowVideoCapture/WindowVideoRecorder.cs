@@ -18,6 +18,7 @@ public sealed class WindowVideoRecorder : IDisposable
 {
     private const int FramePoolBufferCount = 2;
     private const int RingBufferSlotCount = 4;
+    private const double KeyFrameIntervalSeconds = 2;
 
     // MFVideoFormat_H264 - not exposed as a named field by SharpDX.MediaFoundation.VideoFormatGuids
     // in this version (only the wrong "H264Es" elementary-stream variant exists there).
@@ -31,6 +32,7 @@ public sealed class WindowVideoRecorder : IDisposable
     private static readonly Guid CodecApiMeanBitRate = new("f7222374-2144-4815-b550-a37f8e12ee52");
     private static readonly Guid CodecApiMaxBitRate = new("9651eae4-39b9-4ebf-85ef-d7f444ec7465");
     private static readonly Guid CodecApiGopSize = new("95f31b26-95a4-41aa-9303-246a7fc6eef1");
+    private static readonly Guid CodecApiForceKeyFrame = new("398c1b98-8353-475a-9ef2-8f265d260345");
     private static readonly Guid MftFriendlyNameKey = new("314ffbae-5b41-4c95-9c19-4e7d586face3"); // MFT_FRIENDLY_NAME_Attribute
 
     private readonly IntPtr _windowHandle;
@@ -46,6 +48,13 @@ public sealed class WindowVideoRecorder : IDisposable
     private SinkWriter? _sinkWriter;
     private int _sinkStreamIndex;
     private int _sinkStreamIndexAudio;
+    // The sink writer's video encoder (an owned IMFTransform reference), for its settings and forced keyframes.
+    private IntPtr _videoEncoder;
+    private bool _usingCompactSettings;
+    private int _gopFrames;
+    // Set once the compact settings failed on this window's encoder (rejected at setup, or no frame encoded with
+    // them), so later recordings go straight to CBR. Survives Stop(): the same instance records many landings.
+    private volatile bool _compactSettingsFailed;
     private bool _audioEnabled;
     private double _framesPerSecond;
     private Channel<PendingFrame>? _frameChannel;
@@ -56,6 +65,9 @@ public sealed class WindowVideoRecorder : IDisposable
     private long _writtenFrameCount;
     private long _noFreeSlotDropCount;
     private long _channelFullDropCount;
+    private long _encodedFrameCount;
+    private long _encodeErrorCount;
+    private long _forcedKeyFrameCount;
     private long _frameArrivedStartTimestamp;
     // Volatile: read by the WGC FrameArrived callback on its own thread, like _hasFirstFrame.
     private volatile bool _isRecording;
@@ -147,6 +159,9 @@ public sealed class WindowVideoRecorder : IDisposable
         Interlocked.Exchange(ref _writtenFrameCount, 0);
         Interlocked.Exchange(ref _noFreeSlotDropCount, 0);
         Interlocked.Exchange(ref _channelFullDropCount, 0);
+        Interlocked.Exchange(ref _encodedFrameCount, 0);
+        Interlocked.Exchange(ref _encodeErrorCount, 0);
+        Interlocked.Exchange(ref _forcedKeyFrameCount, 0);
         Interlocked.Exchange(ref _frameArrivedStartTimestamp, Stopwatch.GetTimestamp());
     }
 
@@ -230,25 +245,7 @@ public sealed class WindowVideoRecorder : IDisposable
             _audioEnabled = false;
         }
 
-        try
-        {
-            CreateSinkWriter(outputPath, framesPerSecond, compact: true);
-        }
-        catch (Exception compactEx)
-        {
-            // An encoder that rejects the VBR/profile/GOP settings still gets the plain CBR setup that always worked.
-            AppLogger.WriteLine($"Compact video encoder settings rejected, falling back to CBR: {compactEx.Message}");
-            _sinkWriter?.Dispose();
-            _sinkWriter = null;
-            try
-            {
-                CreateSinkWriter(outputPath, framesPerSecond, compact: false);
-            }
-            catch (Exception ex)
-            {
-                throw new InvalidOperationException("The MP4 sink writer could not be created.", ex); // Start() cleans up.
-            }
-        }
+        CreateSinkWriter(outputPath, framesPerSecond); // On failure, Start() cleans up.
 
         _frameChannel = Channel.CreateBounded<PendingFrame>(new BoundedChannelOptions(RingBufferSlotCount)
         {
@@ -269,63 +266,60 @@ public sealed class WindowVideoRecorder : IDisposable
     private static long Pack(int hi, int lo) => ((long)hi << 32) | (uint)lo;
 
     /// <summary>
-    /// Creates the sink writer. <paramref name="compact"/> asks the encoder for peak-constrained VBR at ~0.05 bits
-    /// per pixel per frame (6.2 Mbps average at 1080p60, peaks up to 2x), High profile and a keyframe every 2 s:
-    /// about half the size of the old CBR at 0.10 bpp with no visible loss, and quiet stretches (taxi, rollout)
-    /// cost even less. Encoders otherwise default to Baseline profile and CBR. Without it, that old CBR setup.
-    /// The encoder input type must stay minimal (as below): a type with extra attributes (e.g. a decoder's output
-    /// type) made the sink writer insert a converter that forced a constant frame rate, moving frames off their
-    /// capture timestamps and so out of sync with the data.
+    /// Creates the sink writer with the compact video settings (see <see cref="AddVideoStream"/>), or the plain CBR
+    /// setup that always worked if this window's encoder rejects them (or failed with them before). Only the video
+    /// encoder setup falls back: a bad path, the audio stream or BeginWriting failing are errors either way.
     /// </summary>
-    private void CreateSinkWriter(string outputPath, double framesPerSecond, bool compact)
+    private void CreateSinkWriter(string outputPath, double framesPerSecond)
     {
-        var bitrate = compact
-            ? (int)Math.Clamp(Width * Height * framesPerSecond * 0.05, 2_000_000, 25_000_000)
-            : (int)Math.Clamp(Width * Height * framesPerSecond * 0.10, 4_000_000, 50_000_000);
-
-        // The sink writer keeps its own references to the attributes and media types, so ours are released here.
-        using var attributes = new MediaAttributes(3);
-        attributes.Set(SinkWriterAttributeKeys.D3DManager, _dxgiDeviceManager);
-        attributes.Set(SinkWriterAttributeKeys.ReadwriteEnableHardwareTransforms, 1);
-        attributes.Set(SinkWriterAttributeKeys.DisableThrottling, 1);
-
-        _sinkWriter = MediaFactory.CreateSinkWriterFromURL(outputPath, null, attributes);
-
-        using var outputType = new MediaType();
-        outputType.Set(MediaTypeAttributeKeys.MajorType, MediaTypeGuids.Video);
-        outputType.Set(MediaTypeAttributeKeys.Subtype, MFVideoFormatH264);
-        outputType.Set(MediaTypeAttributeKeys.AvgBitrate, bitrate);
-        outputType.Set(MediaTypeAttributeKeys.InterlaceMode, (int)VideoInterlaceMode.Progressive);
-        outputType.Set(MediaTypeAttributeKeys.FrameSize, Pack(Width, Height));
-        outputType.Set(MediaTypeAttributeKeys.FrameRate, Pack((int)framesPerSecond, 1));
-        outputType.Set(MediaTypeAttributeKeys.PixelAspectRatio, Pack(1, 1));
-        if (compact)
+        _usingCompactSettings = !_compactSettingsFailed;
+        _gopFrames = Math.Max(1, (int)Math.Round(framesPerSecond * KeyFrameIntervalSeconds));
+        _sinkWriter = OpenSinkWriter(outputPath);
+        try
         {
-            outputType.Set(Mpeg2ProfileKey, H264ProfileHigh);
+            AddVideoStream(framesPerSecond, _usingCompactSettings);
         }
-        _sinkWriter.AddStream(outputType, out _sinkStreamIndex);
+        catch (Exception compactEx) when (_usingCompactSettings)
+        {
+            AppLogger.WriteLine($"Video encoder rejected the compact settings (VBR, High profile, GOP), falling back to CBR: {compactEx.Message}");
+            _compactSettingsFailed = true;
+            _usingCompactSettings = false;
 
-        using var inputType = new MediaType();
-        inputType.Set(MediaTypeAttributeKeys.MajorType, MediaTypeGuids.Video);
-        inputType.Set(MediaTypeAttributeKeys.Subtype, VideoFormatGuids.Argb32);
-        inputType.Set(MediaTypeAttributeKeys.InterlaceMode, (int)VideoInterlaceMode.Progressive);
-        inputType.Set(MediaTypeAttributeKeys.FrameSize, Pack(Width, Height));
-        inputType.Set(MediaTypeAttributeKeys.FrameRate, Pack((int)framesPerSecond, 1));
-        if (compact)
-        {
-            // The sink writer hands these to the encoder via ICodecAPI.
-            using var encoderParameters = new MediaAttributes(4);
-            encoderParameters.Set(CodecApiRateControlMode, RateControlPeakConstrainedVbr);
-            encoderParameters.Set(CodecApiMeanBitRate, bitrate);
-            encoderParameters.Set(CodecApiMaxBitRate, bitrate * 2);
-            encoderParameters.Set(CodecApiGopSize, Math.Max(1, (int)Math.Round(framesPerSecond * 2)));
-            _sinkWriter.SetInputMediaType(_sinkStreamIndex, inputType, encoderParameters);
+            // A stream can't be removed from a sink writer, so the fallback needs a new one on the same file. Ours is
+            // the only reference to the rejected one (no encoder reference is taken before its stream is set up), so
+            // disposing it releases its encoder and file; deleting the file checks that.
+            _sinkWriter.Dispose();
+            _sinkWriter = null;
+            try
+            {
+                File.Delete(outputPath);
+            }
+            catch (Exception ex)
+            {
+                AppLogger.WriteLine($"Rejected encoder's output file still in use, overwriting it: {ex.Message}");
+            }
+
+            _sinkWriter = OpenSinkWriter(outputPath);
+            try
+            {
+                AddVideoStream(framesPerSecond, compact: false);
+            }
+            catch (Exception ex)
+            {
+                throw new InvalidOperationException(
+                    $"The video encoder rejected both the compact settings ({compactEx.Message}) and CBR ({ex.Message}).", ex);
+            }
         }
-        else
+
+        try
         {
-            _sinkWriter.SetInputMediaType(_sinkStreamIndex, inputType, null);
+            _sinkWriter.GetServiceForStream(_sinkStreamIndex, Guid.Empty, typeof(Transform).GUID, out _videoEncoder);
+            LogEncoderSettings();
         }
-        LogEncoderSettings();
+        catch (Exception ex)
+        {
+            AppLogger.WriteLine($"Could not get the video encoder: {ex.Message}");
+        }
 
         if (_audioEnabled)
         {
@@ -354,6 +348,65 @@ public sealed class WindowVideoRecorder : IDisposable
         _sinkWriter.BeginWriting();
     }
 
+    private SinkWriter OpenSinkWriter(string outputPath)
+    {
+        // The sink writer keeps its own references to the attributes and media types, so ours are released here.
+        using var attributes = new MediaAttributes(3);
+        attributes.Set(SinkWriterAttributeKeys.D3DManager, _dxgiDeviceManager);
+        attributes.Set(SinkWriterAttributeKeys.ReadwriteEnableHardwareTransforms, 1);
+        attributes.Set(SinkWriterAttributeKeys.DisableThrottling, 1);
+        return MediaFactory.CreateSinkWriterFromURL(outputPath, null, attributes);
+    }
+
+    /// <summary>
+    /// Adds the H.264 stream. <paramref name="compact"/> asks the encoder for peak-constrained VBR at ~0.05 bits
+    /// per pixel per frame (6.2 Mbps average at 1080p60, peaks up to 2x), High profile and a GOP of 2 s worth of
+    /// frames at the nominal rate (WGC delivers frames only when the window changes, so the encoder task also forces
+    /// a keyframe once 2 s of video pass without one): about half the size of the old CBR at 0.10 bpp with no
+    /// visible loss. Encoders otherwise default to Baseline profile and CBR. Without it, that old CBR setup.
+    /// The encoder input type must stay minimal (as below): a type with extra attributes (e.g. a decoder's output
+    /// type) made the sink writer insert a converter that forced a constant frame rate, moving frames off their
+    /// capture timestamps and so out of sync with the data.
+    /// </summary>
+    private void AddVideoStream(double framesPerSecond, bool compact)
+    {
+        var bitrate = compact
+            ? (int)Math.Clamp(Width * Height * framesPerSecond * 0.05, 2_000_000, 25_000_000)
+            : (int)Math.Clamp(Width * Height * framesPerSecond * 0.10, 4_000_000, 50_000_000);
+
+        using var outputType = new MediaType();
+        outputType.Set(MediaTypeAttributeKeys.MajorType, MediaTypeGuids.Video);
+        outputType.Set(MediaTypeAttributeKeys.Subtype, MFVideoFormatH264);
+        outputType.Set(MediaTypeAttributeKeys.AvgBitrate, bitrate);
+        outputType.Set(MediaTypeAttributeKeys.InterlaceMode, (int)VideoInterlaceMode.Progressive);
+        outputType.Set(MediaTypeAttributeKeys.FrameSize, Pack(Width, Height));
+        outputType.Set(MediaTypeAttributeKeys.FrameRate, Pack((int)framesPerSecond, 1));
+        outputType.Set(MediaTypeAttributeKeys.PixelAspectRatio, Pack(1, 1));
+        if (compact)
+        {
+            outputType.Set(Mpeg2ProfileKey, H264ProfileHigh);
+        }
+        _sinkWriter!.AddStream(outputType, out _sinkStreamIndex);
+
+        using var inputType = new MediaType();
+        inputType.Set(MediaTypeAttributeKeys.MajorType, MediaTypeGuids.Video);
+        inputType.Set(MediaTypeAttributeKeys.Subtype, VideoFormatGuids.Argb32);
+        inputType.Set(MediaTypeAttributeKeys.InterlaceMode, (int)VideoInterlaceMode.Progressive);
+        inputType.Set(MediaTypeAttributeKeys.FrameSize, Pack(Width, Height));
+        inputType.Set(MediaTypeAttributeKeys.FrameRate, Pack((int)framesPerSecond, 1));
+
+        // The sink writer hands these to the encoder via ICodecAPI.
+        using var encoderParameters = compact ? new MediaAttributes(4) : null;
+        if (encoderParameters is not null)
+        {
+            encoderParameters.Set(CodecApiRateControlMode, RateControlPeakConstrainedVbr);
+            encoderParameters.Set(CodecApiMeanBitRate, bitrate);
+            encoderParameters.Set(CodecApiMaxBitRate, bitrate * 2);
+            encoderParameters.Set(CodecApiGopSize, _gopFrames);
+        }
+        _sinkWriter.SetInputMediaType(_sinkStreamIndex, inputType, encoderParameters);
+    }
+
     /// <summary>
     /// Logs the video encoder and the settings it actually applied: an encoder may accept settings it ignores,
     /// so this is the only way to tell from app.log what a recording got. Never throws.
@@ -362,11 +415,17 @@ public sealed class WindowVideoRecorder : IDisposable
     {
         try
         {
-            _sinkWriter!.GetServiceForStream(_sinkStreamIndex, Guid.Empty, typeof(Transform).GUID, out var transformPointer);
-            using var transform = new Transform(transformPointer);
+            // The wrapper releases the reference it's given, so it gets its own; _videoEncoder stays owned by Stop().
+            Marshal.AddRef(_videoEncoder);
+            using var transform = new Transform(_videoEncoder);
 
             var name = "unknown encoder";
-            try { name = transform.Attributes.Get<string>(MftFriendlyNameKey); } catch { }
+            try
+            {
+                using var transformAttributes = transform.Attributes;
+                name = transformAttributes.Get<string>(MftFriendlyNameKey);
+            }
+            catch { }
 
             var profile = "?";
             try
@@ -379,17 +438,19 @@ public sealed class WindowVideoRecorder : IDisposable
             }
             catch { }
 
-            var codecApi = (ICodecAPI)Marshal.GetObjectForIUnknown(transformPointer);
+            var encoder = Marshal.GetUniqueObjectForIUnknown(_videoEncoder);
             try
             {
-                string Read(Guid api) => codecApi.GetValue(ref api, out var value) == 0 ? $"{value}" : "?";
+                var codecApi = encoder as ICodecAPI;
+                string Read(Guid api) => codecApi is not null && codecApi.GetValue(ref api, out var value) == 0 ? $"{value}" : "?";
                 AppLogger.WriteLine(
                     $"Video encoder: {name}, {Width}x{Height}, profile {profile}, rate control {Read(CodecApiRateControlMode)}, " +
-                    $"mean {Read(CodecApiMeanBitRate)} bps, max {Read(CodecApiMaxBitRate)} bps, GOP {Read(CodecApiGopSize)}.");
+                    $"mean {Read(CodecApiMeanBitRate)} bps, max {Read(CodecApiMaxBitRate)} bps, GOP {Read(CodecApiGopSize)}" +
+                    (codecApi is null ? " (no ICodecAPI)." : "."));
             }
             finally
             {
-                Marshal.ReleaseComObject(codecApi);
+                Marshal.ReleaseComObject(encoder);
             }
         }
         catch (Exception ex)
@@ -615,45 +676,127 @@ public sealed class WindowVideoRecorder : IDisposable
 
     private async Task EncodeFramesAsync(ChannelReader<PendingFrame> reader)
     {
-        await foreach (var pending in reader.ReadAllAsync())
+        var keyFrameApi = _usingCompactSettings ? CreateKeyFrameApi() : null;
+        var framesSinceKeyFrame = int.MaxValue;
+        long lastKeyFrameTime = 0;
+        try
         {
-            try
+            await foreach (var pending in reader.ReadAllAsync())
             {
-                if (_sinkWriter is null)
+                EncodeFrame(pending, keyFrameApi, ref framesSinceKeyFrame, ref lastKeyFrameTime);
+            }
+        }
+        finally
+        {
+            if (keyFrameApi is not null)
+            {
+                Marshal.ReleaseComObject(keyFrameApi);
+            }
+        }
+    }
+
+    /// <summary>
+    /// The GOP is a frame count, but WGC delivers frames only when the window changes, so at a lower frame rate
+    /// (or a paused sim) keyframes would drift further apart in time and scrub seeks would decode longer. This lets
+    /// the encoder task force one when <see cref="KeyFrameIntervalSeconds"/> of video pass without one. Created on
+    /// the encoder task's own thread, so its calls aren't marshaled to the UI thread's STA. Null if unsupported.
+    /// </summary>
+    private ICodecAPI? CreateKeyFrameApi()
+    {
+        if (_videoEncoder == IntPtr.Zero)
+        {
+            return null;
+        }
+
+        try
+        {
+            var encoder = Marshal.GetUniqueObjectForIUnknown(_videoEncoder);
+            var api = CodecApiForceKeyFrame;
+            if (encoder is ICodecAPI codecApi && codecApi.IsSupported(ref api) == 0)
+            {
+                return codecApi;
+            }
+            Marshal.ReleaseComObject(encoder);
+        }
+        catch (Exception ex)
+        {
+            AppLogger.WriteLine($"Could not query keyframe forcing: {ex.Message}");
+            return null;
+        }
+
+        AppLogger.WriteLine("Video encoder can't force keyframes; at low frame rates they're further than 2 s apart.");
+        return null;
+    }
+
+    private void EncodeFrame(PendingFrame pending, ICodecAPI? keyFrameApi, ref int framesSinceKeyFrame, ref long lastKeyFrameTime)
+    {
+        try
+        {
+            if (_sinkWriter is null)
+            {
+                return;
+            }
+
+            // The encoder makes its own keyframe every _gopFrames frames (also the first); otherwise force one once
+            // the interval has passed in video time. A forced keyframe starts a new GOP.
+            var keyFrame = framesSinceKeyFrame >= _gopFrames;
+            if (!keyFrame && keyFrameApi is not null
+                && pending.SampleTime100ns - lastKeyFrameTime >= (long)(KeyFrameIntervalSeconds * TimeSpan.TicksPerSecond))
+            {
+                var api = CodecApiForceKeyFrame;
+                object value = 1u;
+                keyFrame = keyFrameApi.SetValue(ref api, ref value) == 0;
+                if (keyFrame)
                 {
-                    continue;
-                }
-
-                MediaFactory.CreateDXGISurfaceBuffer(
-                    typeof(Texture2D).GUID,
-                    _ringTextures![pending.SlotIndex],
-                    0,
-                    new SharpDX.Mathematics.Interop.RawBool(false),
-                    out var mediaBuffer);
-
-                // CreateDXGISurfaceBuffer leaves CurrentLength at 0 even though MaxLength correctly
-                // reflects the surface size - confirmed empirically that WriteSample rejects the
-                // sample with E_INVALIDARG unless CurrentLength is set explicitly, same as a plain
-                // CPU memory buffer.
-                mediaBuffer.CurrentLength = mediaBuffer.MaxLength;
-
-                using (mediaBuffer)
-                using (var sample = MediaFactory.CreateSample())
-                {
-                    sample.AddBuffer(mediaBuffer);
-                    sample.SampleTime = pending.SampleTime100ns;
-                    sample.SampleDuration = pending.Duration100ns;
-                    _sinkWriter.WriteSample(_sinkStreamIndex, sample);
+                    Interlocked.Increment(ref _forcedKeyFrameCount);
                 }
             }
-            catch (Exception ex)
+            if (keyFrame)
             {
-                AppLogger.WriteLine($"Error encoding frame: {ex.Message}");
+                framesSinceKeyFrame = 0;
+                lastKeyFrameTime = pending.SampleTime100ns;
             }
-            finally
+            framesSinceKeyFrame++;
+
+            MediaFactory.CreateDXGISurfaceBuffer(
+                typeof(Texture2D).GUID,
+                _ringTextures![pending.SlotIndex],
+                0,
+                new SharpDX.Mathematics.Interop.RawBool(false),
+                out var mediaBuffer);
+
+            // CreateDXGISurfaceBuffer leaves CurrentLength at 0 even though MaxLength correctly
+            // reflects the surface size - confirmed empirically that WriteSample rejects the
+            // sample with E_INVALIDARG unless CurrentLength is set explicitly, same as a plain
+            // CPU memory buffer.
+            mediaBuffer.CurrentLength = mediaBuffer.MaxLength;
+
+            using (mediaBuffer)
+            using (var sample = MediaFactory.CreateSample())
             {
-                _freeSlotChannel!.Writer.TryWrite(pending.SlotIndex);
+                sample.AddBuffer(mediaBuffer);
+                sample.SampleTime = pending.SampleTime100ns;
+                sample.SampleDuration = pending.Duration100ns;
+                _sinkWriter.WriteSample(_sinkStreamIndex, sample);
             }
+            Interlocked.Increment(ref _encodedFrameCount);
+        }
+        catch (Exception ex)
+        {
+            AppLogger.WriteLine($"Error encoding frame: {ex.Message}");
+            Interlocked.Increment(ref _encodeErrorCount);
+
+            // An encoder can accept the compact settings at setup and still fail on frames; this recording's video
+            // is lost then, but later ones fall back to CBR.
+            if (_usingCompactSettings && !_compactSettingsFailed && Interlocked.Read(ref _encodedFrameCount) == 0)
+            {
+                _compactSettingsFailed = true;
+                AppLogger.WriteLine("No frame encoded with the compact video settings; later recordings will use CBR.");
+            }
+        }
+        finally
+        {
+            _freeSlotChannel!.Writer.TryWrite(pending.SlotIndex);
         }
     }
 
@@ -699,6 +842,14 @@ public sealed class WindowVideoRecorder : IDisposable
         _encoderTask?.GetAwaiter().GetResult();
         _encoderTask = null;
         _frameChannel = null;
+        if (_videoEncoder != IntPtr.Zero)
+        {
+            AppLogger.WriteLine(
+                $"Video encoder: {Interlocked.Read(ref _encodedFrameCount)} frames encoded, {Interlocked.Read(ref _encodeErrorCount)} failed, " +
+                $"{Interlocked.Read(ref _forcedKeyFrameCount)} keyframes forced.");
+            Marshal.Release(_videoEncoder);
+            _videoEncoder = IntPtr.Zero;
+        }
 
         _audioCapture?.Stop();
         _audioEncoderTask?.GetAwaiter().GetResult();
@@ -860,7 +1011,7 @@ public sealed class WindowVideoRecorder : IDisposable
         IntPtr GetInterface([In] ref Guid iid);
     }
 
-    // Only the methods up to GetValue are declared; the vtable order must match codecapi.h.
+    // Only the methods up to SetValue are declared; the vtable order must match codecapi.h.
     [ComImport]
     [Guid("901db4c7-31ce-41a2-85dc-8fa0bf41b8da")]
     [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -872,5 +1023,6 @@ public sealed class WindowVideoRecorder : IDisposable
         [PreserveSig] int GetParameterValues(ref Guid api, IntPtr values, IntPtr valuesCount);
         [PreserveSig] int GetDefaultValue(ref Guid api, IntPtr value);
         [PreserveSig] int GetValue(ref Guid api, out object? value);
+        [PreserveSig] int SetValue(ref Guid api, ref object value);
     }
 }

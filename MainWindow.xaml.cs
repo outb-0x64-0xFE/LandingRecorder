@@ -358,13 +358,26 @@ public partial class MainWindow : Window
             return;
         }
 
-        PauseForUserScroll();
-        _viewModel.ScrollViewTo(_viewModel.ViewStartSeconds - e.Delta / 120.0 * _viewModel.ViewWindowSeconds / 10);
+        var start = _viewModel.ViewStartSeconds;
+        _viewModel.ScrollViewTo(start - e.Delta / 120.0 * _viewModel.ViewWindowSeconds / 10);
+        if (_viewModel.ViewStartSeconds != start) // Not already at that end.
+        {
+            PauseForUserScroll();
+        }
         e.Handled = true;
     }
 
-    /// <summary>Raised only by user interaction with the scrollbar (drag, track click, arrows), not by binding updates.</summary>
-    private void ViewScrollBar_Scroll(object sender, ScrollEventArgs e) => PauseForUserScroll();
+    /// <summary>
+    /// Raised only by user interaction with the scrollbar, not by binding updates. Its arrows, track and thumb raise it
+    /// only when the value changed, but releasing the thumb always raises EndScroll, even for a click without a drag.
+    /// </summary>
+    private void ViewScrollBar_Scroll(object sender, ScrollEventArgs e)
+    {
+        if (e.ScrollEventType != ScrollEventType.EndScroll)
+        {
+            PauseForUserScroll();
+        }
+    }
 
     /// <summary>
     /// Playback pages the graph to keep its cursor in view, which would snap a user's scroll straight back, so

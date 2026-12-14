@@ -150,7 +150,7 @@ When a recording stops, its files are saved automatically to the **Save recordin
 
 | File | Contents |
 |---|---|
-| `flight-YYYYMMDD-HHMMSS.mp4` | H.264 video of the simulator window, including the simulator's sound. At 1920×1080 and 60 fps it takes about 45 MB per minute, less when the picture changes little. |
+| `flight-YYYYMMDD-HHMMSS.mp4` | H.264 video of the simulator window, including the simulator's sound. At 1920×1080 and 60 fps it averages about 48 MB per minute including the sound (short peaks use up to twice that rate). Some graphics cards' encoders use less while the picture changes little, others don't. |
 | `flight-YYYYMMDD-HHMMSS.json` | The recorded data, saved under the same name as the video. |
 
 If video recording is turned off in Settings, or the simulator window can't be found, only the `.json` file is written. Nothing is saved if no data points were recorded.
